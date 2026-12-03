@@ -1,6 +1,6 @@
 [package]
 name = "agnostic-process"
-version = "0.3.0"
+version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -20,15 +20,14 @@ smol = ["dep:smol", "async-process"]
 [dependencies]
 agnostic-io.workspace = true
 futures-util.workspace = true
-paste = "1"
+paste.workspace = true
 
 async-process = { version = "2", optional = true }
 tokio = { workspace = true, default-features = false, optional = true, features = ["process"] }
 smol = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(windows)'.dev-dependencies.windows-sys]
-version = "0.61"
-default-features = false
+workspace = true
 features = [
   "Win32_Foundation",
   "Win32_System_Threading",

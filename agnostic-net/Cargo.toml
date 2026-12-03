@@ -1,6 +1,6 @@
 [package]
 name = "agnostic-net"
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -39,7 +39,7 @@ smol = ["std", "dep:smol", "agnostic-lite/smol", "pin-project-lite", "async-io"]
 rustix = { version = "1", features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
 socket2 = "0.6"
 
 [dependencies]
@@ -55,7 +55,7 @@ tokio-stream = { version = "0.1", default-features = false, optional = true, fea
 ] }
 
 async-io = { workspace = true, optional = true }
-paste = "1"
+paste.workspace = true
 pin-project-lite = { workspace = true, optional = true }
 smol = { workspace = true, default-features = false, optional = true }
 
