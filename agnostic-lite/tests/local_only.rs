@@ -378,7 +378,7 @@ fn local_sleep_reset_moves_the_deadline() {
   let mut sleep = LocalOnlyRuntime::sleep_local(Duration::from_secs(600));
   AsyncLocalSleep::reset(Pin::new(&mut sleep), Instant::now());
   assert!(
-    LocalOnlyRuntime::block_on(async { sleep.await }) <= Instant::now(),
+    LocalOnlyRuntime::block_on(sleep) <= Instant::now(),
     "the reset deadline is already reached"
   );
 }
