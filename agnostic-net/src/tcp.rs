@@ -227,6 +227,17 @@ pub trait OwnedWriteHalf: AsyncWrite + Unpin + Send + Sync + 'static {
   /// Shuts down the write half and without closing the read half.
   fn forget(self);
 
+  /// Returns `true` if `poll_write_vectored` hands every buffer to the socket in one call.
+  ///
+  /// When this returns `false`, `poll_write_vectored` may write only the first non-empty
+  /// buffer, which is the default behaviour of `futures_util::AsyncWrite`; a caller that
+  /// wants one system call should then join its buffers first.
+  ///
+  /// The default implementation returns `false`.
+  fn is_write_vectored(&self) -> bool {
+    false
+  }
+
   /// Returns the local address that this stream is bound to.
   fn local_addr(&self) -> io::Result<SocketAddr>;
 
@@ -313,6 +324,17 @@ pub trait TcpStream:
 
   /// Gets the value of the `TCP_NODELAY` option on this socket.
   fn nodelay(&self) -> io::Result<bool>;
+
+  /// Returns `true` if `poll_write_vectored` hands every buffer to the socket in one call.
+  ///
+  /// When this returns `false`, `poll_write_vectored` may write only the first non-empty
+  /// buffer, which is the default behaviour of `futures_util::AsyncWrite`; a caller that
+  /// wants one system call should then join its buffers first.
+  ///
+  /// The default implementation returns `false`.
+  fn is_write_vectored(&self) -> bool {
+    false
+  }
 
   /// Splits the stream to read and write halves.
   fn into_split(self) -> (Self::OwnedReadHalf, Self::OwnedWriteHalf);

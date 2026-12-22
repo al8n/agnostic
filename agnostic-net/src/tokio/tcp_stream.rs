@@ -49,6 +49,15 @@ impl futures_util::AsyncWrite for TcpStream {
     Pin::new(&mut (&mut self.stream).compat_write()).poll_write(cx, buf)
   }
 
+  fn poll_write_vectored(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    bufs: &[io::IoSlice<'_>],
+  ) -> Poll<io::Result<usize>> {
+    // `tokio_util::compat::Compat` does not forward vectored writes.
+    ::tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
+  }
+
   fn poll_flush(
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
@@ -83,6 +92,18 @@ impl tokio::io::AsyncWrite for TcpStream {
       .poll_write(cx, buf)
   }
 
+  fn poll_write_vectored(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    bufs: &[io::IoSlice<'_>],
+  ) -> Poll<io::Result<usize>> {
+    ::tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    ::tokio::io::AsyncWrite::is_write_vectored(&self.stream)
+  }
+
   fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     Pin::new(&mut self.stream).poll_flush(cx)
   }
@@ -105,6 +126,10 @@ impl super::super::TcpStream for TcpStream {
   type ReuniteError = ::tokio::net::tcp::ReuniteError;
 
   tcp_stream_common_methods!("tokio"::stream);
+
+  fn is_write_vectored(&self) -> bool {
+    ::tokio::io::AsyncWrite::is_write_vectored(&self.stream)
+  }
 
   fn into_split(self) -> (Self::OwnedReadHalf, Self::OwnedWriteHalf) {
     let (read, write) = self.stream.into_split();
