@@ -6,6 +6,7 @@ permissions:
 on:
   pull_request:
     paths:
+      - ".github/workflows/dns.yml"
       - "agnostic-dns/src/**"
       - "agnostic-dns/tests/**"
       - "agnostic-dns/Cargo.toml"
@@ -19,6 +20,7 @@ on:
     branches:
       - main
     paths:
+      - ".github/workflows/dns.yml"
       - "agnostic-dns/src/**"
       - "agnostic-dns/tests/**"
       - "agnostic-dns/Cargo.toml"
@@ -81,3 +83,54 @@ jobs:
         run: rustup update stable
       - run: cargo fmt --all --check -p agnostic-dns
         working-directory: agnostic-dns
+
+  standalone-link:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Link standalone downstream binary for tokio and smol
+        run: |
+          set -euo pipefail
+          repo_root=$(pwd)
+          for feat in tokio smol; do
+            tmpdir=$(mktemp -d)
+            mkdir -p "$tmpdir/src"
+            cat > "$tmpdir/Cargo.toml" <<EOF
+          [workspace]
+
+          [package]
+          name = "dns-standalone-link"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          agnostic-dns = { path = "${repo_root}/agnostic-dns", features = ["${feat}"] }
+          EOF
+            cat > "$tmpdir/src/main.rs" <<EOF
+          use std::pin::pin;
+          use std::task::{Context, Waker};
+
+          use agnostic_dns::net::${feat}::Net;
+          use agnostic_dns::{AsyncConnectionProvider, Dns, GOOGLE, ResolverConfig};
+
+          fn main() {
+            let dns = Dns::<Net>::builder_with_config(
+              ResolverConfig::udp_and_tcp(&GOOGLE),
+              AsyncConnectionProvider::new(),
+            )
+            .build()
+            .expect("build resolver");
+            if std::env::args().len() > 100 {
+              let mut fut = pin!(dns.lookup_ip("example.com."));
+              let mut cx = Context::from_waker(Waker::noop());
+              let _ = std::future::Future::poll(fut.as_mut(), &mut cx);
+            }
+          }
+          EOF
+            echo "=== Standalone downstream link check: ${feat} ==="
+            cargo tree --manifest-path "$tmpdir/Cargo.toml" -e features -i once_cell
+            cargo run --manifest-path "$tmpdir/Cargo.toml"
+            rm -rf "$tmpdir"
+          done
