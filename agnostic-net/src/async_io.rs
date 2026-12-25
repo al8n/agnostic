@@ -45,6 +45,14 @@ macro_rules! owned_halves {
           ::std::pin::Pin::new(&mut (&mut self.stream)).poll_write(cx, buf)
         }
 
+        fn poll_write_vectored(
+          mut self: ::std::pin::Pin<&mut Self>,
+          cx: &mut ::std::task::Context<'_>,
+          bufs: &[::std::io::IoSlice<'_>],
+        ) -> ::std::task::Poll<::std::io::Result<usize>> {
+          ::futures_util::AsyncWrite::poll_write_vectored(::std::pin::Pin::new(&mut (&mut self.stream)), cx, bufs)
+        }
+
         fn poll_flush(
           mut self: ::std::pin::Pin<&mut Self>,
           cx: &mut ::std::task::Context<'_>,
@@ -85,6 +93,18 @@ macro_rules! owned_halves {
             .poll_write(cx, buf)
         }
 
+        fn poll_write_vectored(
+          self: ::std::pin::Pin<&mut Self>,
+          cx: &mut ::std::task::Context<'_>,
+          bufs: &[::std::io::IoSlice<'_>],
+        ) -> ::std::task::Poll<::std::io::Result<usize>> {
+          ::futures_util::AsyncWrite::poll_write_vectored(self, cx, bufs)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+          $crate::OwnedWriteHalf::is_write_vectored(self)
+        }
+
         fn poll_flush(self: ::std::pin::Pin<&mut Self>, cx: &mut ::std::task::Context<'_>) -> ::std::task::Poll<::std::io::Result<()>> {
           ::std::pin::Pin::new(&mut ::agnostic_io::tokio_compat::FuturesAsyncWriteCompatExt::compat_write(self.get_mut()))
             .poll_flush(cx)
@@ -108,6 +128,12 @@ macro_rules! owned_halves {
         fn forget(mut self) {
           self.shutdown_on_drop = false;
           drop(self);
+        }
+
+        // `async_net::TcpStream::poll_write_vectored` passes the buffers to
+        // `std::net::TcpStream::write_vectored`, one system call for all of them.
+        fn is_write_vectored(&self) -> bool {
+          true
         }
 
         tcp_stream_owned_write_half_common_methods!(stream);
@@ -187,6 +213,14 @@ macro_rules! tcp_stream {
           ::std::pin::Pin::new(&mut (&mut self.stream)).poll_write(cx, buf)
         }
 
+        fn poll_write_vectored(
+          mut self: ::std::pin::Pin<&mut Self>,
+          cx: &mut ::std::task::Context<'_>,
+          bufs: &[::std::io::IoSlice<'_>],
+        ) -> ::std::task::Poll<::std::io::Result<usize>> {
+          ::futures_util::AsyncWrite::poll_write_vectored(::std::pin::Pin::new(&mut (&mut self.stream)), cx, bufs)
+        }
+
         fn poll_flush(
           mut self: ::std::pin::Pin<&mut Self>,
           cx: &mut std::task::Context<'_>,
@@ -227,6 +261,18 @@ macro_rules! tcp_stream {
             .poll_write(cx, buf)
         }
 
+        fn poll_write_vectored(
+          self: ::std::pin::Pin<&mut Self>,
+          cx: &mut ::std::task::Context<'_>,
+          bufs: &[::std::io::IoSlice<'_>],
+        ) -> ::std::task::Poll<::std::io::Result<usize>> {
+          ::futures_util::AsyncWrite::poll_write_vectored(self, cx, bufs)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+          $crate::TcpStream::is_write_vectored(self)
+        }
+
         fn poll_flush(self: ::std::pin::Pin<&mut Self>, cx: &mut ::std::task::Context<'_>) -> ::std::task::Poll<::std::io::Result<()>> {
           ::std::pin::Pin::new(&mut agnostic_io::tokio_compat::FuturesAsyncWriteCompatExt::compat_write(self.get_mut()))
             .poll_flush(cx)
@@ -245,6 +291,12 @@ macro_rules! tcp_stream {
         type ReuniteError = ReuniteError;
 
         tcp_stream_common_methods!($runtime::stream);
+
+        // `async_net::TcpStream::poll_write_vectored` passes the buffers to
+        // `std::net::TcpStream::write_vectored`, one system call for all of them.
+        fn is_write_vectored(&self) -> bool {
+          true
+        }
 
         fn shutdown(&self, how: ::std::net::Shutdown) -> ::std::io::Result<()> {
           self.stream.shutdown(how)

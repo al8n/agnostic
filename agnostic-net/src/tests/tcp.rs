@@ -54,6 +54,12 @@ macro_rules! test_suites {
       partial_read,
       read_vectored,
       write_vectored,
+      write_vectored_pieces,
+      write_vectored_split,
+      #[cfg(feature = "tokio")]
+      tokio_write_vectored,
+      #[cfg(feature = "tokio")]
+      tokio_write_vectored_split,
       double_bind,
       tcp_clone_smoke,
       tcp_clone_two_read,
@@ -83,6 +89,9 @@ mod smol;
 
 #[cfg(feature = "tokio")]
 mod tokio;
+
+#[cfg(feature = "tokio")]
+mod defaults;
 
 macro_rules! t {
   ($e:expr) => {
@@ -447,20 +456,102 @@ async fn write_vectored<N: Net>() {
     let a = [];
     let b = [10];
     let c = [11, 12];
-    t!(
+    let len = t!(
       s1.write_vectored(&[IoSlice::new(&a), IoSlice::new(&b), IoSlice::new(&c)])
         .await
     );
+    // The default `poll_write_vectored` writes only the first non-empty buffer.
+    assert_eq!(len, 3);
 
-    let mut buf = [0; 4];
-    let len = t!(s2.read(&mut buf).await);
-    // some implementations don't support writev, so we may only write the first buffer
-    if len == 1 {
-      assert_eq!(buf, [10, 0, 0, 0]);
-    } else {
-      assert_eq!(len, 3);
-      assert_eq!(buf, [10, 11, 12, 0]);
-    }
+    let mut buf = [0; 3];
+    t!(s2.read_exact(&mut buf).await);
+    assert_eq!(buf, [10, 11, 12]);
+  })
+  .await
+}
+
+const VECTORED_HEAD: &[u8] = b"head";
+const VECTORED_BODY: &[u8] = b"body";
+
+fn vectored_pieces() -> [IoSlice<'static>; 3] {
+  [
+    IoSlice::new(VECTORED_HEAD),
+    IoSlice::new(&[]),
+    IoSlice::new(VECTORED_BODY),
+  ]
+}
+
+/// Checks that one vectored write of [`vectored_pieces`] returned `n` and that the peer
+/// receives the pieces joined.
+async fn check_vectored_write<S>(peer: &mut S, n: usize)
+where
+  S: futures_util::AsyncRead + Unpin,
+{
+  assert!(
+    n > VECTORED_HEAD.len(),
+    "the vectored write stopped after the first piece: {n} bytes"
+  );
+  assert_eq!(n, VECTORED_HEAD.len() + VECTORED_BODY.len());
+
+  let mut buf = [0; 8];
+  t!(peer.read_exact(&mut buf).await);
+  assert_eq!(&buf, b"headbody");
+}
+
+async fn write_vectored_pieces<N: Net>() {
+  each_ip(&mut |addr| async move {
+    let srv = t!(<N::TcpListener as TcpListener>::bind(&addr).await);
+    let mut s1 = t!(<N::TcpStream as TcpStream>::connect(&addr).await);
+    let mut s2 = t!(srv.accept().await).0;
+
+    assert!(<N::TcpStream as TcpStream>::is_write_vectored(&s1));
+    let n = t!(s1.write_vectored(&vectored_pieces()).await);
+    check_vectored_write(&mut s2, n).await;
+  })
+  .await
+}
+
+async fn write_vectored_split<N: Net>() {
+  use crate::tcp::OwnedWriteHalf;
+
+  each_ip(&mut |addr| async move {
+    let srv = t!(<N::TcpListener as TcpListener>::bind(&addr).await);
+    let s1 = t!(<N::TcpStream as TcpStream>::connect(&addr).await);
+    let mut s2 = t!(srv.accept().await).0;
+
+    let (_r, mut w) = s1.into_split();
+    assert!(OwnedWriteHalf::is_write_vectored(&w));
+    let n = t!(w.write_vectored(&vectored_pieces()).await);
+    check_vectored_write(&mut s2, n).await;
+  })
+  .await
+}
+
+#[cfg(feature = "tokio")]
+async fn tokio_write_vectored<N: Net>() {
+  each_ip(&mut |addr| async move {
+    let srv = t!(<N::TcpListener as TcpListener>::bind(&addr).await);
+    let mut s1 = t!(<N::TcpStream as TcpStream>::connect(&addr).await);
+    let mut s2 = t!(srv.accept().await).0;
+
+    assert!(::tokio::io::AsyncWrite::is_write_vectored(&s1));
+    let n = t!(::tokio::io::AsyncWriteExt::write_vectored(&mut s1, &vectored_pieces()).await);
+    check_vectored_write(&mut s2, n).await;
+  })
+  .await
+}
+
+#[cfg(feature = "tokio")]
+async fn tokio_write_vectored_split<N: Net>() {
+  each_ip(&mut |addr| async move {
+    let srv = t!(<N::TcpListener as TcpListener>::bind(&addr).await);
+    let s1 = t!(<N::TcpStream as TcpStream>::connect(&addr).await);
+    let mut s2 = t!(srv.accept().await).0;
+
+    let (_r, mut w) = s1.into_split();
+    assert!(::tokio::io::AsyncWrite::is_write_vectored(&w));
+    let n = t!(::tokio::io::AsyncWriteExt::write_vectored(&mut w, &vectored_pieces()).await);
+    check_vectored_write(&mut s2, n).await;
   })
   .await
 }

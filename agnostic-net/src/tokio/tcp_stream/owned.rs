@@ -69,6 +69,15 @@ impl futures_util::io::AsyncWrite for OwnedWriteHalf {
     Pin::new(&mut (&mut self.stream).compat_write()).poll_write(cx, buf)
   }
 
+  fn poll_write_vectored(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    bufs: &[io::IoSlice<'_>],
+  ) -> Poll<io::Result<usize>> {
+    // `tokio_util::compat::Compat` does not forward vectored writes.
+    ::tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
+  }
+
   fn poll_flush(
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
@@ -88,6 +97,18 @@ impl ::tokio::io::AsyncWrite for OwnedWriteHalf {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     Pin::new(&mut agnostic_io::tokio_compat::FuturesAsyncWriteCompatExt::compat_write(self.get_mut()))
       .poll_write(cx, buf)
+  }
+
+  fn poll_write_vectored(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    bufs: &[io::IoSlice<'_>],
+  ) -> Poll<io::Result<usize>> {
+    ::tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut self.stream), cx, bufs)
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    ::tokio::io::AsyncWrite::is_write_vectored(&self.stream)
   }
 
   fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -110,6 +131,10 @@ impl super::super::super::OwnedWriteHalf for OwnedWriteHalf {
 
   fn forget(self) {
     self.stream.forget()
+  }
+
+  fn is_write_vectored(&self) -> bool {
+    ::tokio::io::AsyncWrite::is_write_vectored(&self.stream)
   }
 
   tcp_stream_owned_write_half_common_methods!(stream);
