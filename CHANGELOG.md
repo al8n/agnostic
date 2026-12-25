@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-## agnostic-net 0.4.2 - Unreleased
+## agnostic-net 0.4.3 - 2026-12-25
 
 ### Added
 - `TcpStream::is_write_vectored` and `OwnedWriteHalf::is_write_vectored` report whether `poll_write_vectored` hands every buffer to the socket in one call. The default implementation returns `false`; the tokio and smol types return `true`.
