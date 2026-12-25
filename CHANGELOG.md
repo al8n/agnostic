@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+- `agnostic-dns`: enable `once_cell/std` so binaries depending on `agnostic-dns` no longer fail to link with undefined `_critical_section_1_0_acquire` / `_critical_section_1_0_release` symbols when `hickory-resolver` 0.26 is used without another dependency enabling `once_cell/std`.
+
 ## agnostic-net 0.4.3 - 2026-12-25
 
 ### Added
