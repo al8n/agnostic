@@ -361,6 +361,14 @@ pub trait LocalRuntimeLite: Sized + Unpin + Copy + Send + Sync + 'static {
     getrandom::fill(out).map_err(|err| RandomError(RandomErrorKind::Getrandom(err)))
   }
 
+  /// The addresses of a host name, as the system finds them. It blocks its thread, so async code calls it through
+  /// [`spawn_blocking`](Self::spawn_blocking).
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+  fn lookup(host: &str, port: u16) -> std::io::Result<std::vec::Vec<std::net::SocketAddr>> {
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
+  }
+
   cfg_time_with_docsrs!(
     /// Returns an instant corresponding to "now".
     fn now() -> Self::Instant {
@@ -736,6 +744,20 @@ mod calendar_and_chance_tests {
       Ok(())
     }
 
+    fn lookup(host: &str, port: u16) -> std::io::Result<std::vec::Vec<std::net::SocketAddr>> {
+      if host == "example.invalid" {
+        Ok(std::vec![std::net::SocketAddr::from((
+          [127, 0, 0, 1],
+          port
+        ))])
+      } else {
+        Err(std::io::Error::new(
+          std::io::ErrorKind::NotFound,
+          "unknown host",
+        ))
+      }
+    }
+
     fn interval_local(interval: Duration) -> Self::LocalInterval {
       TokioRuntime::interval_local(interval)
     }
@@ -820,5 +842,35 @@ mod calendar_and_chance_tests {
     assert!(!err.to_string().is_empty());
     let io_err: std::io::Error = err.into();
     assert_eq!(io_err.kind(), std::io::ErrorKind::Other);
+  }
+
+  #[test]
+  fn default_lookup_resolves_loopback_literal() {
+    let addrs = TokioRuntime::lookup("127.0.0.1", 8080).expect("loopback literal resolves");
+    assert_eq!(
+      addrs,
+      std::vec![std::net::SocketAddr::from(([127, 0, 0, 1], 8080))]
+    );
+  }
+
+  #[test]
+  fn runtime_can_override_lookup() {
+    fn resolve<R: LocalRuntimeLite>(
+      host: &str,
+      port: u16,
+    ) -> std::io::Result<std::vec::Vec<std::net::SocketAddr>> {
+      R::lookup(host, port)
+    }
+
+    let addrs = resolve::<DeterministicRuntime>("example.invalid", 443)
+      .expect("overridden lookup resolves example.invalid");
+    assert_eq!(
+      addrs,
+      std::vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]
+    );
+
+    let err = resolve::<DeterministicRuntime>("other.invalid", 443)
+      .expect_err("unknown host returns runtime error");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
   }
 }
