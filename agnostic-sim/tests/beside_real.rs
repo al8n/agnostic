@@ -97,6 +97,13 @@ enum UdpClosedOutcome {
   Silent,
 }
 
+fn expect_err<T, E>(res: Result<T, E>) -> E {
+  match res {
+    Ok(_) => panic!("expected Err"),
+    Err(e) => e,
+  }
+}
+
 fn is_reset_like(kind: io::ErrorKind) -> bool {
   matches!(
     kind,
@@ -421,7 +428,7 @@ fn beside_real_16_tcp_connect_refused_port() {
     let ln = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = ln.local_addr().unwrap();
     drop(ln);
-    N::TcpStream::connect(addr).await.unwrap_err().kind()
+    expect_err(N::TcpStream::connect(addr).await).kind()
   }
 
   let sim = run_sim_outcomes(prog::<SimNet>);
@@ -460,10 +467,7 @@ fn beside_real_17_tcp_connect_timeout_succeeds() {
 #[test]
 fn beside_real_18_tcp_bind_foreign_ip_addr_not_available() {
   async fn prog<N: Net>() -> io::ErrorKind {
-    N::TcpListener::bind("1.1.1.1:9999")
-      .await
-      .unwrap_err()
-      .kind()
+    expect_err(N::TcpListener::bind("1.1.1.1:9999").await).kind()
   }
 
   let sim = run_sim_outcomes(prog::<SimNet>);
@@ -480,7 +484,7 @@ fn beside_real_19_tcp_bind_duplicate_addr_in_use() {
   async fn prog<N: Net>() -> io::ErrorKind {
     let ln = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = ln.local_addr().unwrap();
-    let err = N::TcpListener::bind(addr).await.unwrap_err();
+    let err = expect_err(N::TcpListener::bind(addr).await);
     drop(ln);
     err.kind()
   }
@@ -770,7 +774,7 @@ fn beside_real_27_tcp_peek_split_reunite_try_clone_and_options() {
 
     let (r1, w1) = c1.into_split();
     let (r2, w2) = c2.into_split();
-    let err = N::TcpStream::reunite(r1, w2).unwrap_err();
+    let err = expect_err(N::TcpStream::reunite(r1, w2));
     let (r1, w2) = err.into_components();
     let mut c1 = N::TcpStream::reunite(r1, w1).unwrap();
     let c2 = N::TcpStream::reunite(r2, w2).unwrap();
@@ -800,12 +804,12 @@ fn beside_real_27_tcp_peek_split_reunite_try_clone_and_options() {
 #[test]
 fn beside_real_28_udp_send_recv_peek_connect_and_bind_errors() {
   async fn prog<N: Net>() -> bool {
-    let foreign_err = N::UdpSocket::bind("1.1.1.1:9999").await.unwrap_err().kind();
+    let foreign_err = expect_err(N::UdpSocket::bind("1.1.1.1:9999").await).kind();
     let a = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let b = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let a_addr = a.local_addr().unwrap();
     let b_addr = b.local_addr().unwrap();
-    let dup_err = N::UdpSocket::bind(a_addr).await.unwrap_err().kind();
+    let dup_err = expect_err(N::UdpSocket::bind(a_addr).await).kind();
 
     a.send_to(b"dgram", b_addr).await.unwrap();
     let mut buf = [0u8; 16];
