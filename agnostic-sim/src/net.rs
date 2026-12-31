@@ -387,11 +387,14 @@ impl NetState {
   }
 
   /// Resolves the active [`Plan`] from `from` to `to`.
-  /// Loopback / self-traffic uses a healthy [`Plan::new()`] unless the user explicitly installed
-  /// a link plan for `(from, to)`.
+  /// Self-traffic on a named host (`from == to`, non-loopback) uses a healthy [`Plan::new()`]
+  /// unless an explicit per-link plan was installed for `(from, to)`.
   pub(crate) fn plan_for(&self, from: IpAddr, to: IpAddr) -> Plan {
     if let Some(plan) = self.links.get(&(from, to)) {
       return plan.clone();
+    }
+    if from == to && !from.is_loopback() {
+      return Plan::new();
     }
     self.default_plan.clone()
   }
