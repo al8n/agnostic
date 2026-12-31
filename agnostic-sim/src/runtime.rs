@@ -107,7 +107,7 @@ impl LocalRuntimeLite for SimRuntime {
 
   fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let run = current();
-    let _ = run.shared.with(|st| {
+    run.shared.with(|st| {
       st.digest.feed(b'L', u64::from(port));
       st.digest.bytes(host.as_bytes());
       st.trace("lookup");

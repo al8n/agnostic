@@ -25,6 +25,8 @@ use crate::{
   world::{BOOT, Due, MAIN, Note, Run, Shared, Task, World, enter, leave, lock, panic_message},
 };
 
+type TraceLog = Vec<(u64, Duration, &'static str, u64)>;
+
 /// What a finished run has to say about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -174,11 +176,7 @@ impl Sim {
     }
   }
 
-  fn run_inner<F, Fut, T>(
-    self,
-    scenario: F,
-    record: bool,
-  ) -> (T, Report, Vec<(u64, Duration, &'static str, u64)>)
+  fn run_inner<F, Fut, T>(self, scenario: F, record: bool) -> (T, Report, TraceLog)
   where
     F: FnOnce(World) -> Fut,
     Fut: Future<Output = T> + 'static,
@@ -507,9 +505,7 @@ fn advance_step_clock(shared: &Shared) {
 
 fn jump_clock(run: &Run, max_time: Duration) -> bool {
   let jumped = run.shared.with(|st| {
-    let Some(&(next_at, _)) = st.due.keys().next() else {
-      return None;
-    };
+    let &(next_at, _) = st.due.keys().next()?;
     if next_at > st.now {
       st.now = next_at;
     }
@@ -548,7 +544,7 @@ fn list_waiting(run: &Run, include_main: bool) -> String {
   }
 }
 
-fn build_report(shared: &Shared) -> (Report, Vec<(u64, Duration, &'static str, u64)>) {
+fn build_report(shared: &Shared) -> (Report, TraceLog) {
   shared.with(|st| {
     let report = Report {
       seed: st.seed,
