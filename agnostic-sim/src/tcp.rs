@@ -18,7 +18,7 @@ use agnostic_net::{
 use futures_util::stream::Stream;
 
 use crate::{
-  host::{current_host_id, host_default_ip, host_is_silent, resolve_bind_addr},
+  host::{current_host_id, host_default_ip, host_is_silent, host_unreachable, resolve_bind_addr},
   net::{
     ConnectOutcome, DEFAULT_BACKLOG, Endpoint, ListenerState, NetEvent, NetState, PendingAccept,
     TcpSegment, dummy_listener,
@@ -230,7 +230,7 @@ impl TcpListener for SimTcpListener {
     let mut last_err = None;
     for raw_candidate in addrs {
       let bound = shared.with(|st| {
-        let candidate = resolve_bind_addr(st, host_id, raw_candidate);
+        let candidate = resolve_bind_addr(st, host_id, raw_candidate)?;
         let actual_addr = if candidate.port() == 0 {
           let Some(ephemeral) = st.net.alloc_tcp_ephemeral(candidate.ip()) else {
             return Err(io::Error::new(
@@ -241,7 +241,7 @@ impl TcpListener for SimTcpListener {
           st.net.release_tcp_addr(ephemeral);
           ephemeral
         } else {
-          if st.net.tcp_bind_index.contains_key(&candidate) {
+          if st.net.tcp_addr_conflicts(candidate) {
             return Err(io::Error::new(
               io::ErrorKind::AddrInUse,
               format!("address already in use: {candidate}"),
@@ -814,6 +814,7 @@ impl TcpStream for SimTcpStream {
         .get_mut(&self.id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))?;
       ep.refs += 1;
+      ep.read_refs += 1;
       Ok(Self {
         id: self.id,
         shared: self.shared.clone(),
@@ -930,11 +931,7 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
     );
     let plan_fwd = st.net.plan_for(client_addr.ip(), target.ip());
     let plan_rev = st.net.plan_for(target.ip(), client_addr.ip());
-    let target_dark = st
-      .ip_to_host
-      .get(&target.ip())
-      .and_then(|hid| st.hosts.get(hid))
-      .is_some_and(|h| h.dead_silently);
+    let target_dark = host_unreachable(st, target.ip());
     let delay = if plan_fwd.down || plan_rev.down || target_dark {
       st.count("connect timed out (link down)");
       st.net.draw_connect_timeout()
@@ -1305,14 +1302,11 @@ fn poll_write_id(
         schedule_segment_locked(st, id, pid, TcpSegment::Data(piece), take);
       }
     } else {
-      // Peer already gone: if the remote host is powered off (cut_power), nobody answers; once it
-      // restarts (or on normal close), a reset arrives one RTT later.
-      let peer_dark = st
-        .ip_to_host
-        .get(&peer_ip)
-        .and_then(|hid| st.hosts.get(hid))
-        .is_some_and(|h| h.dead_silently);
-      if !peer_dark {
+      // Peer already gone: if the remote host is powered off (cut_power) or the link is down,
+      // nobody answers; once it restarts (or on normal close), a reset arrives one RTT later.
+      let peer_dark = host_unreachable(st, peer_ip);
+      let plan_rev_down = st.net.plan_for(peer_ip, local_ip).down;
+      if !peer_dark && !plan.down && !plan_rev_down {
         let rtt = st.net.draw_delay(&plan).saturating_mul(2);
         let at = st.now.saturating_add(rtt);
         let key = (at, st.next_id());
@@ -1435,7 +1429,10 @@ fn release_endpoint_ref_locked(
   }
   let should_remove = if let Some(ep) = st.net.tcp_endpoints.get_mut(&id) {
     if close_read {
-      ep.read_open = false;
+      ep.read_refs = ep.read_refs.saturating_sub(1);
+      if ep.read_refs == 0 {
+        ep.read_open = false;
+      }
     }
     ep.refs = ep.refs.saturating_sub(1);
     ep.refs == 0
@@ -1591,11 +1588,7 @@ pub(crate) fn handle_tcp_connect(
 
   let plan_fwd = st.net.plan_for(client_addr.ip(), target.ip());
   let plan_rev = st.net.plan_for(target.ip(), client_addr.ip());
-  let target_dark = st
-    .ip_to_host
-    .get(&target.ip())
-    .and_then(|hid| st.hosts.get(hid))
-    .is_some_and(|h| h.dead_silently);
+  let target_dark = host_unreachable(st, target.ip());
   if plan_fwd.down || plan_rev.down || target_dark {
     st.net.release_tcp_addr(client_addr);
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
@@ -1674,6 +1667,7 @@ pub(crate) fn handle_tcp_connect(
       local_addr: client_addr,
       peer_addr: target,
       refs: 1,
+      read_refs: 1,
       read_open: true,
       write_open: true,
       peer_fin: false,
@@ -1704,6 +1698,7 @@ pub(crate) fn handle_tcp_connect(
       local_addr: target,
       peer_addr: client_addr,
       refs: 1,
+      read_refs: 1,
       read_open: true,
       write_open: true,
       peer_fin: false,
@@ -1769,26 +1764,27 @@ pub(crate) fn handle_tcp_deliver(
   if dst_missing_or_closed_read {
     if matches!(segment, TcpSegment::Data(ref b) if !b.is_empty())
       && src_id != 0
-      && st.net.tcp_endpoints.contains_key(&src_id)
-    {
-      // Data arriving at a closed endpoint triggers a RST back to sender one way later.
-      let delay = st
+      && let Some((peer_ip, local_ip)) = st
         .net
         .tcp_endpoints
         .get(&src_id)
-        .map(|s| st.net.plan_for(s.peer_addr.ip(), s.local_addr.ip()))
-        .map(|p| st.net.draw_delay(&p))
-        .unwrap_or_default();
-      let key = (st.now.saturating_add(delay), st.next_id());
-      st.due.insert(
-        key,
-        Due::Net(NetEvent::TcpDeliver {
-          src_id: dst_id,
-          dst_id: src_id,
-          segment: TcpSegment::Reset,
-          wire_len: 0,
-        }),
-      );
+        .map(|s| (s.peer_addr.ip(), s.local_addr.ip()))
+    {
+      let plan_rev = st.net.plan_for(peer_ip, local_ip);
+      if !host_unreachable(st, peer_ip) && !plan_rev.down {
+        // Data arriving at a closed endpoint triggers a RST back to sender one way later.
+        let delay = st.net.draw_delay(&plan_rev);
+        let key = (st.now.saturating_add(delay), st.next_id());
+        st.due.insert(
+          key,
+          Due::Net(NetEvent::TcpDeliver {
+            src_id: dst_id,
+            dst_id: src_id,
+            segment: TcpSegment::Reset,
+            wire_len: 0,
+          }),
+        );
+      }
     }
     return;
   }

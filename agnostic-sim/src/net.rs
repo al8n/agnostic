@@ -243,6 +243,7 @@ pub(crate) struct Endpoint {
   pub(crate) local_addr: SocketAddr,
   pub(crate) peer_addr: SocketAddr,
   pub(crate) refs: usize,
+  pub(crate) read_refs: usize,
   pub(crate) read_open: bool,
   pub(crate) write_open: bool,
   pub(crate) peer_fin: bool,
@@ -399,12 +400,54 @@ impl NetState {
     self.default_plan.clone()
   }
 
+  pub(crate) fn tcp_addr_conflicts(&self, addr: SocketAddr) -> bool {
+    if self.tcp_bind_index.contains_key(&addr) {
+      return true;
+    }
+    if !(addr.ip().is_unspecified() || addr.ip().is_loopback()) {
+      return false;
+    }
+    let wildcard = match addr.ip() {
+      IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port()),
+      IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port()),
+    };
+    if addr.ip().is_unspecified() {
+      self
+        .tcp_bind_index
+        .keys()
+        .any(|k| k.port() == addr.port() && k.is_ipv4() == addr.is_ipv4() && k.ip().is_loopback())
+    } else {
+      self.tcp_bind_index.contains_key(&wildcard)
+    }
+  }
+
+  pub(crate) fn udp_addr_conflicts(&self, addr: SocketAddr) -> bool {
+    if self.udp_bind_index.contains_key(&addr) {
+      return true;
+    }
+    if !(addr.ip().is_unspecified() || addr.ip().is_loopback()) {
+      return false;
+    }
+    let wildcard = match addr.ip() {
+      IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port()),
+      IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port()),
+    };
+    if addr.ip().is_unspecified() {
+      self
+        .udp_bind_index
+        .keys()
+        .any(|k| k.port() == addr.port() && k.is_ipv4() == addr.is_ipv4() && k.ip().is_loopback())
+    } else {
+      self.udp_bind_index.contains_key(&wildcard)
+    }
+  }
+
   pub(crate) fn alloc_tcp_ephemeral(&mut self, ip: IpAddr) -> Option<SocketAddr> {
     let start = self.link_rng.below(EPHEMERAL_SPAN) as u16;
     for offset in 0..EPHEMERAL_SPAN as u16 {
       let port = EPHEMERAL_START.wrapping_add(start.wrapping_add(offset) % (EPHEMERAL_SPAN as u16));
       let addr = SocketAddr::new(ip, port);
-      if !self.tcp_in_use.contains_key(&addr) && !self.tcp_bind_index.contains_key(&addr) {
+      if !self.tcp_in_use.contains_key(&addr) && !self.tcp_addr_conflicts(addr) {
         self.tcp_in_use.insert(addr, 1);
         return Some(addr);
       }
@@ -426,7 +469,7 @@ impl NetState {
     for offset in 0..EPHEMERAL_SPAN as u16 {
       let port = EPHEMERAL_START.wrapping_add(start.wrapping_add(offset) % (EPHEMERAL_SPAN as u16));
       let addr = SocketAddr::new(ip, port);
-      if !self.udp_bind_index.contains_key(&addr) {
+      if !self.udp_addr_conflicts(addr) {
         return Some(port);
       }
     }

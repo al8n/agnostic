@@ -155,7 +155,7 @@ impl SimUdpSocket {
     let host_id = current_host_id();
     let shared = run.shared.clone();
     let ids = shared.with(|st| {
-      let address = resolve_bind_addr(st, host_id, address);
+      let address = resolve_bind_addr(st, host_id, address)?;
       let actual_addr = if address.port() == 0 {
         let Some(port) = st.net.alloc_udp_port(address.ip()) else {
           return Err(io::Error::new(
@@ -165,7 +165,7 @@ impl SimUdpSocket {
         };
         SocketAddr::new(address.ip(), port)
       } else {
-        if st.net.udp_bind_index.contains_key(&address) {
+        if st.net.udp_addr_conflicts(address) {
           return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("address already in use: {address}"),
@@ -315,7 +315,7 @@ impl UdpSocket for SimUdpSocket {
     let mut last_err = None;
     for raw_candidate in addrs {
       let bound = shared.with(|st| {
-        let candidate = resolve_bind_addr(st, host_id, raw_candidate);
+        let candidate = resolve_bind_addr(st, host_id, raw_candidate)?;
         let actual_addr = if candidate.port() == 0 {
           let Some(port) = st.net.alloc_udp_port(candidate.ip()) else {
             return Err(io::Error::new(
@@ -325,7 +325,7 @@ impl UdpSocket for SimUdpSocket {
           };
           SocketAddr::new(candidate.ip(), port)
         } else {
-          if st.net.udp_bind_index.contains_key(&candidate) {
+          if st.net.udp_addr_conflicts(candidate) {
             return Err(io::Error::new(
               io::ErrorKind::AddrInUse,
               format!("address already in use: {candidate}"),

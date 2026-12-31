@@ -255,19 +255,48 @@ pub(crate) fn host_default_ip(st: &State, host_id: u64, ipv6: bool) -> IpAddr {
   }
 }
 
-/// Maps `0.0.0.0` / `::` to the host's own IP when binding or routing on a named host.
-pub(crate) fn resolve_bind_addr(st: &State, host_id: u64, addr: SocketAddr) -> SocketAddr {
+/// Maps `0.0.0.0` / `::` to the host's own IP when binding on a named host, and rejects IPs
+/// that do not belong to the calling host with `AddrNotAvailable`.
+pub(crate) fn resolve_bind_addr(
+  st: &State,
+  host_id: u64,
+  addr: SocketAddr,
+) -> std::io::Result<SocketAddr> {
   if host_id == SCENARIO_HOST {
-    return addr;
+    if addr.ip().is_unspecified() || addr.ip().is_loopback() {
+      return Ok(addr);
+    }
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::AddrNotAvailable,
+      format!("address not available on host: {addr}"),
+    ));
   }
+  let Some(h) = st.hosts.get(&host_id) else {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::AddrNotAvailable,
+      format!("unknown host for bind: {addr}"),
+    ));
+  };
   match addr.ip() {
-    IpAddr::V4(v4) if v4.is_unspecified() => {
-      SocketAddr::new(host_default_ip(st, host_id, false), addr.port())
-    }
-    IpAddr::V6(v6) if v6.is_unspecified() => {
-      SocketAddr::new(host_default_ip(st, host_id, true), addr.port())
-    }
-    _ => addr,
+    IpAddr::V4(v4) if v4.is_unspecified() => Ok(SocketAddr::new(IpAddr::V4(h.v4), addr.port())),
+    IpAddr::V6(v6) if v6.is_unspecified() => Ok(SocketAddr::new(IpAddr::V6(h.v6), addr.port())),
+    ip if ip.is_loopback() || ip == IpAddr::V4(h.v4) || ip == IpAddr::V6(h.v6) => Ok(addr),
+    _ => Err(std::io::Error::new(
+      std::io::ErrorKind::AddrNotAvailable,
+      format!("address not available on host `{}`: {addr}", h.name),
+    )),
+  }
+}
+
+/// Returns `true` when `ip` does not exist in the simulated world or belongs to a host whose
+/// power was cut (`cut_power`), so packets sent to it vanish silently.
+pub(crate) fn host_unreachable(st: &State, ip: IpAddr) -> bool {
+  if ip.is_loopback() || ip.is_unspecified() {
+    return false;
+  }
+  match st.ip_to_host.get(&ip).and_then(|hid| st.hosts.get(hid)) {
+    Some(h) => h.dead_silently,
+    None => true,
   }
 }
 
