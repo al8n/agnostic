@@ -335,3 +335,119 @@ fn world_set_plan_between_hosts_is_directional_and_deterministic() {
     assert!(world.living().is_empty());
   });
 }
+
+#[test]
+fn dns_lookup_draws_latency_and_unknown_name_fails_until_named() {
+  let mut saw_fast = false;
+  let mut saw_slow = false;
+
+  for seed in 0..400u64 {
+    let ((unknown_failed, elapsed), _) = Sim::new(Options::new(seed)).run(|world| async move {
+      let srv = world.host("dns-srv", || async {
+        let ln = SimTcpListener::bind("0.0.0.0:7100").await.unwrap();
+        if let Ok((mut s, _)) = ln.accept().await {
+          let _ = s.write_all(b"ok").await;
+        }
+      });
+
+      let unknown_failed = SimTcpStream::connect("missing.example:7100").await.is_err();
+      world.name("service.example", [srv.address()]);
+
+      let start = SimRuntime::now();
+      let mut c = SimTcpStream::connect("service.example:7100").await.unwrap();
+      let mut buf = [0u8; 2];
+      c.read_exact(&mut buf).await.unwrap();
+      assert_eq!(&buf, b"ok");
+      let elapsed = agnostic_lite::time::Instant::elapsed(&start);
+      srv.ended().await;
+      (unknown_failed, elapsed)
+    });
+    assert!(unknown_failed);
+    if elapsed < Duration::from_secs(1) {
+      saw_fast = true;
+    }
+    if elapsed >= Duration::from_secs(4) {
+      saw_slow = true;
+    }
+    if saw_fast && saw_slow {
+      break;
+    }
+  }
+  assert!(saw_fast, "normal DNS lookups should finish within ~50 ms");
+  assert!(
+    saw_slow,
+    "some DNS lookups across 400 seeds should draw the ~5 s slow spike"
+  );
+}
+
+#[test]
+fn planted_mistake_host_assumes_farewell_survives_kill_found_within_1000_seeds() {
+  struct DropFarewell {
+    sock: SimUdpSocket,
+    dst: SocketAddr,
+  }
+  impl Drop for DropFarewell {
+    fn drop(&mut self) {
+      let _ = self.sock.try_send_message(&agnostic_sim::Message {
+        to: self.dst,
+        from: None,
+        ecn: None,
+        segment: None,
+        octets: b"bye",
+      });
+    }
+  }
+
+  let mut caught = None;
+  for seed in 0..1000u64 {
+    let res = catch_unwind(|| {
+      Sim::new(Options::new(seed)).run(|world| async move {
+        let saw_bye = Arc::new(AtomicBool::new(false));
+        let saw_bye_s = saw_bye.clone();
+        let watcher = world.host("watcher", move || {
+          let saw_bye_s = saw_bye_s.clone();
+          async move {
+            let sock = SimUdpSocket::bind("0.0.0.0:9200").await.unwrap();
+            let mut buf = [0u8; 8];
+            if let Ok((n, _)) = sock.recv_from(&mut buf).await
+              && &buf[..n] == b"bye"
+            {
+              saw_bye_s.store(true, Ordering::SeqCst);
+            }
+          }
+        });
+        let dst = SocketAddr::new(watcher.address(), 9200);
+
+        let worker = world.host("worker", move || async move {
+          let sock = SimUdpSocket::bind("0.0.0.0:0").await.unwrap();
+          let _farewell = DropFarewell { sock, dst };
+          SimRuntime::sleep(Duration::from_secs(60)).await;
+        });
+
+        let mut dice = world.dice();
+        SimRuntime::sleep(dice.between(Duration::from_millis(5)..Duration::from_millis(20))).await;
+        if dice.below(2) == 0 {
+          worker.kill();
+        } else {
+          worker.cut_power();
+        }
+        SimRuntime::sleep(Duration::from_millis(30)).await;
+        watcher.kill();
+        watcher.ended().await;
+        // Bug: assumes worker's Drop farewell always reached watcher before exit.
+        assert!(
+          saw_bye.load(Ordering::SeqCst),
+          "watcher relied on worker's Drop farewell"
+        );
+      });
+    });
+    if res.is_err() {
+      caught = Some(seed);
+      break;
+    }
+  }
+  assert!(
+    caught.is_some(),
+    "host farewell relying on Drop under kill/cut_power must be caught within 1,000 seeds"
+  );
+}
