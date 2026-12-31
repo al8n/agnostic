@@ -1427,10 +1427,13 @@ fn release_endpoint_ref_locked(
   close_write: bool,
   wakers: &mut Vec<Waker>,
 ) {
+  let Some(host_id) = st.net.tcp_endpoints.get(&id).map(|ep| ep.host_id) else {
+    return;
+  };
+  if host_is_silent(st, host_id) {
+    return;
+  }
   let should_remove = if let Some(ep) = st.net.tcp_endpoints.get_mut(&id) {
-    if host_is_silent(st, ep.host_id) {
-      return;
-    }
     if close_read {
       ep.read_open = false;
     }
