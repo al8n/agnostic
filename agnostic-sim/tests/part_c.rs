@@ -475,3 +475,30 @@ fn host_reaches_itself_over_a_healthy_line_even_when_network_is_down() {
     assert!(world.living().is_empty());
   });
 }
+
+#[test]
+fn host_cannot_bind_another_hosts_ip() {
+  Sim::new(Options::new(713)).run(|world| async move {
+    let a = world.host("a", || async {
+      SimRuntime::sleep(Duration::from_millis(50)).await;
+    });
+    let a_ip = a.address();
+    let err_kind = Arc::new(std::sync::Mutex::new(None));
+    let err_b = err_kind.clone();
+    let b = world.host("b", move || {
+      let err_b = err_b.clone();
+      async move {
+        let err = SimTcpListener::bind(SocketAddr::new(a_ip, 8080))
+          .await
+          .unwrap_err();
+        *err_b.lock().unwrap() = Some(err.kind());
+      }
+    });
+    b.ended().await;
+    a.ended().await;
+    assert_eq!(
+      *err_kind.lock().unwrap(),
+      Some(io::ErrorKind::AddrNotAvailable)
+    );
+  });
+}

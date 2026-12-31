@@ -605,6 +605,96 @@ fn udp_multicast_is_unsupported() {
   });
 }
 
+#[test]
+fn bind_rejects_foreign_ip_and_wildcard_port_conflict() {
+  Sim::new(Options::new(403)).run(|_| async {
+    assert_eq!(
+      SimTcpListener::bind("1.1.1.1:9999")
+        .await
+        .unwrap_err()
+        .kind(),
+      io::ErrorKind::AddrNotAvailable
+    );
+    assert_eq!(
+      SimUdpSocket::bind("1.1.1.1:9999").await.unwrap_err().kind(),
+      io::ErrorKind::AddrNotAvailable
+    );
+
+    let wild_tcp = SimTcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = wild_tcp.local_addr().unwrap().port();
+    assert_eq!(
+      SimTcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .unwrap_err()
+        .kind(),
+      io::ErrorKind::AddrInUse
+    );
+
+    let wild_udp = SimUdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let uport = wild_udp.local_addr().unwrap().port();
+    assert_eq!(
+      SimUdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], uport)))
+        .await
+        .unwrap_err()
+        .kind(),
+      io::ErrorKind::AddrInUse
+    );
+  });
+}
+
+#[test]
+fn tcp_connect_to_absent_host_times_out_in_20_to_130_seconds() {
+  Sim::new(Options::new(404)).run(|_| async {
+    let start = SimRuntime::now();
+    let err = SimTcpStream::connect("192.0.2.1:80").await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    let elapsed = agnostic_lite::time::Instant::elapsed(&start);
+    assert!(
+      elapsed >= Duration::from_secs(20) && elapsed <= Duration::from_secs(135),
+      "expected 20..130s connect timeout for absent host, got {elapsed:?}"
+    );
+  });
+}
+
+#[test]
+fn tcp_backlog_overflow_retries_and_times_out_and_udp_full_queue_drops() {
+  let (_, report) = Sim::new(Options::new(405)).run(|_| async {
+    // 1. Fill TCP listener backlog (128), then connect one more without accepting -> retries + TimedOut.
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let mut held = Vec::new();
+    for _ in 0..128 {
+      held.push(SimTcpStream::connect(addr).await.unwrap());
+    }
+    let start = SimRuntime::now();
+    let err = SimTcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    let waited = agnostic_lite::time::Instant::elapsed(&start);
+    // 1s + 3s + 7s = 11s of retries.
+    assert!(
+      waited >= Duration::from_secs(10),
+      "expected 1+3+7s backlog retry backoff, got {waited:?}"
+    );
+    drop(held);
+    drop(ln);
+
+    // 2. Shrink UDP receive queue and overflow it -> excess datagrams dropped.
+    let sender = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let recv = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    recv.set_recv_buffer_size(16).unwrap();
+    let dst = recv.local_addr().unwrap();
+    for _ in 0..5 {
+      sender.send_to(b"01234567", dst).await.unwrap();
+    }
+    SimRuntime::sleep(Duration::from_millis(5)).await;
+  });
+  assert_eq!(report.faults().get("connect backlog retry"), Some(&3));
+  assert_eq!(
+    report.faults().get("udp dropped (receive queue full)"),
+    Some(&3)
+  );
+}
+
 // --- 4. Planted network mistakes (design section 11.4), each found within 1,000 seeds ---
 
 #[test]
