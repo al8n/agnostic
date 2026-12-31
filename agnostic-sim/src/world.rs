@@ -261,8 +261,18 @@ impl State {
     self.due.insert(key, Due::Begin(id));
   }
 
-  pub(crate) fn schedule_done(&mut self, id: u64) {
-    let took = if self.closures.below(64) == 0 {
+  pub(crate) fn schedule_done(&mut self, id: u64, is_lookup: bool) {
+    let took = if is_lookup {
+      if self.closures.below(32) == 0 {
+        self.count("lookup took five seconds");
+        Duration::from_secs(5)
+      } else {
+        between(
+          &mut self.closures,
+          Duration::from_micros(100)..Duration::from_millis(50),
+        )
+      }
+    } else if self.closures.below(64) == 0 {
       self.count("a closure took a second");
       Duration::from_secs(1)
     } else {
@@ -443,6 +453,7 @@ pub(crate) struct Run {
   pub(crate) invariants: RefCell<Vec<Invariant>>,
   pub(crate) current_host: Cell<u64>,
   pub(crate) in_closure: Cell<bool>,
+  pub(crate) closure_did_lookup: Cell<bool>,
   pub(crate) caught_panics: bool,
   pub(crate) local_tasks: bool,
 }
@@ -458,6 +469,7 @@ impl Run {
       invariants: RefCell::new(Vec::new()),
       current_host: Cell::new(SCENARIO_HOST),
       in_closure: Cell::new(false),
+      closure_did_lookup: Cell::new(false),
       caught_panics: options.caught_panics,
       local_tasks: options.local_tasks,
     }

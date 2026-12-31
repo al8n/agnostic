@@ -110,6 +110,9 @@ impl LocalRuntimeLite for SimRuntime {
     if let Ok(ip) = host.parse::<IpAddr>() {
       return Ok(vec![SocketAddr::new(ip, port)]);
     }
+    if run.in_closure.get() {
+      run.closure_did_lookup.set(true);
+    }
     let resolved = run.shared.with(|st| {
       st.digest.feed(b'L', u64::from(port));
       st.digest.bytes(host.as_bytes());

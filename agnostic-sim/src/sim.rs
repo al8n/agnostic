@@ -396,7 +396,9 @@ fn process_due(run: &Run) {
         });
         let prev_host = run.current_host.replace(host_id);
         run.in_closure.set(true);
+        run.closure_did_lookup.set(false);
         let (publish, panic_msg) = body();
+        let did_lookup = run.closure_did_lookup.replace(false);
         run.in_closure.set(false);
         run.current_host.set(prev_host);
         if let Some(msg) = panic_msg {
@@ -411,7 +413,7 @@ fn process_due(run: &Run) {
           });
         }
         run.finishing.borrow_mut().insert(id, (host_id, publish));
-        run.shared.with(|st| st.schedule_done(id));
+        run.shared.with(|st| st.schedule_done(id, did_lookup));
       }
       Due::Done(id) => {
         let entry = run.finishing.borrow_mut().remove(&id);
