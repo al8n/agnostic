@@ -1,7 +1,6 @@
 //! Section 11.3 of `agnostic-sim`'s design ("The same seed, the same digest"):
 //! verifies determinism twice in one process (`same()`), across two separate OS processes, and
-//! prints the 20 reference digests so cross-OS runs (Linux, macOS, Windows) can verify exact
-//! bit-for-bit equality.
+//! against the checked-in 20-seed reference file (`digests.txt`) across Linux, macOS, and Windows.
 
 use core::time::Duration;
 use std::{
@@ -18,7 +17,29 @@ use agnostic_sim::{
 use futures_util::{AsyncReadExt, AsyncWriteExt};
 
 const CHILD_ENV: &str = "AGNOSTIC_SIM_DIGEST_CHILD";
+const GOLDEN_DIGESTS: &str = include_str!("digests.txt");
 const SEED_COUNT: u64 = 20;
+
+fn parse_golden_digests() -> Vec<u64> {
+  let mut out = Vec::with_capacity(SEED_COUNT as usize);
+  for line in GOLDEN_DIGESTS.lines() {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+      continue;
+    }
+    let mut parts = line.split_whitespace();
+    let seed: u64 = parts.next().expect("seed column").parse().unwrap();
+    let hex = parts
+      .next()
+      .expect("hex digest column")
+      .strip_prefix("0x")
+      .expect("0x prefix");
+    assert_eq!(seed as usize, out.len(), "digests.txt seeds must be 0..20");
+    out.push(u64::from_str_radix(hex, 16).unwrap());
+  }
+  assert_eq!(out.len(), SEED_COUNT as usize);
+  out
+}
 
 fn run_canonical(seed: u64) -> u64 {
   let (_, report) = Sim::new(Options::new(seed)).run(|world| async move {
@@ -92,7 +113,8 @@ fn twenty_seeds_same_in_process_and_across_two_processes() {
     return;
   }
 
-  // 1. Twice in the same process via `same()` on a smaller inner check + `run_canonical`.
+  // 1. Twice in the same process + verified against `digests.txt`.
+  let golden = parse_golden_digests();
   let mut parent_digests = Vec::with_capacity(SEED_COUNT as usize);
   for seed in 0..SEED_COUNT {
     let d1 = run_canonical(seed);
@@ -101,8 +123,12 @@ fn twenty_seeds_same_in_process_and_across_two_processes() {
       d1, d2,
       "same seed {seed} differed across two runs in one process"
     );
+    assert_eq!(
+      d1, golden[seed as usize],
+      "seed {seed} digest drifted from digests.txt (got {d1:#018x}, expected {:#018x})",
+      golden[seed as usize]
+    );
     parent_digests.push(d1);
-    println!("CANONICAL_DIGEST {seed} {d1:#018x}");
   }
 
   // Also verify `same()` itself on a multi-task scenario.
