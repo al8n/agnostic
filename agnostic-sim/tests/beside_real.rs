@@ -813,7 +813,17 @@ fn beside_real_28_udp_send_recv_peek_connect_and_bind_errors() {
 
     a.send_to(b"dgram", b_addr).await.unwrap();
     let mut buf = [0u8; 16];
-    let (pn, pfrom) = b.peek_from(&mut buf).await.unwrap();
+    // Upstream `async-net 2.0.0`'s `peek_from` calls the non-blocking socket directly without
+    // awaiting readiness and may surface `WouldBlock` on loopback before delivery completes.
+    let (pn, pfrom) = loop {
+      match b.peek_from(&mut buf).await {
+        Ok(res) => break res,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+          N::Runtime::sleep(Duration::from_millis(2)).await;
+        }
+        Err(e) => panic!("unexpected peek_from error: {e}"),
+      }
+    };
     let peek_ok = &buf[..pn] == b"dgram" && pfrom == a_addr;
     let (rn, rfrom) = b.recv_from(&mut buf).await.unwrap();
     let recv_ok = &buf[..rn] == b"dgram" && rfrom == a_addr;
