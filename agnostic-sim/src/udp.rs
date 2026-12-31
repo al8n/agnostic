@@ -369,7 +369,7 @@ impl UdpSocket for SimUdpSocket {
 
   async fn connect<A: ToSocketAddrs<Self::Runtime>>(&self, addr: A) -> io::Result<()> {
     let addrs = addr.to_socket_addrs().await?;
-    for candidate in addrs {
+    if let Some(candidate) = addrs.into_iter().next() {
       let target = NetState::canonical_target(candidate);
       return self.shared.with(|st| {
         let sock = st
