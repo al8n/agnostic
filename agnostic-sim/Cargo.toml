@@ -1,0 +1,24 @@
+[package]
+name = "agnostic-sim"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["asynchronous", "simulation", "development-tools::testing"]
+description = "Deterministic single-threaded runtime simulator for `agnostic`."
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+agnostic-lite = { workspace = true, features = ["std", "time", "random"] }
+futures-util.workspace = true
+pin-project-lite.workspace = true
+
+[dev-dependencies]
+agnostic-lite = { workspace = true, features = ["std", "time", "random", "test", "tokio", "smol"] }
+tokio = { workspace = true, features = ["full"] }

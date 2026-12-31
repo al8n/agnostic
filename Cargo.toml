@@ -6,6 +6,7 @@ members = [
   "agnostic-dns",
   "agnostic-lite",
   "agnostic-io",
+  "agnostic-sim",
   "smol",
   "wasm",
 ]

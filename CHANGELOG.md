@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `ToSocketAddrs` for `str` and `(&str, u16)` now delegates hostname resolution inside `spawn_blocking` to `LocalRuntimeLite::lookup` instead of calling `std::net::ToSocketAddrs` directly.
 
+## agnostic-sim 0.1.0 - Unreleased
+
+### Added
+- New `agnostic-sim` crate providing a deterministic single-threaded simulated runtime (`SimRuntime`, `Sim`, `Options`, `World`, `Dice`, `Report`, `same`, `seeds`) with seeded task scheduling, monotonic and calendar clocks, deterministic `fill_random`, bounded `spawn_blocking` concurrency, and tokio/smol dropped-handle drawing.
+
 ## agnostic-net 0.4.3 - 2026-12-25
 
 ### Added
