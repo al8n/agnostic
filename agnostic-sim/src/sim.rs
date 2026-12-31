@@ -255,9 +255,9 @@ impl Sim {
           );
         }
 
-        poll_spawned(&run, id);
+        let host_id = poll_spawned(&run, id);
         drain_host_actions(&run);
-        check_invariants(&run, id);
+        check_invariants(&run, host_id, id);
         advance_step_clock(&shared);
         continue;
       }
@@ -475,14 +475,14 @@ fn process_due(run: &Run) {
   }
 }
 
-fn poll_spawned(run: &Run, id: u64) {
+fn poll_spawned(run: &Run, id: u64) -> u64 {
   let Some(mut task) = run.tasks.borrow_mut().remove(&id) else {
-    return;
-  };
-  let Some(mut fut) = task.future.take() else {
-    return;
+    return SCENARIO_HOST;
   };
   let host_id = task.host_id;
+  let Some(mut fut) = task.future.take() else {
+    return host_id;
+  };
   let is_host_root = task.is_host_root;
   let prev_host = run.current_host.replace(host_id);
   let mut cx = Context::from_waker(&task.waker);
@@ -528,10 +528,11 @@ fn poll_spawned(run: &Run, id: u64) {
         }
       } else {
         let who = if id == MAIN { "scenario" } else { "task" };
-        fail(run, id, &format!("{who} panicked: {msg}"));
+        fail_on(run, host_id, id, &format!("{who} panicked: {msg}"));
       }
     }
   }
+  host_id
 }
 
 fn drain_host_actions(run: &Run) {
@@ -740,7 +741,7 @@ fn start_host(run: &Run, host_id: u64) {
   run.shared.wake(task_id);
 }
 
-fn check_invariants(run: &Run, last_task: u64) {
+fn check_invariants(run: &Run, host_id: u64, last_task: u64) {
   let violated = {
     let invs = run.invariants.borrow();
     invs
@@ -748,7 +749,12 @@ fn check_invariants(run: &Run, last_task: u64) {
       .find_map(|(rule, check)| (!check()).then(|| rule.clone()))
   };
   if let Some(rule) = violated {
-    fail(run, last_task, &format!("invariant violated: {rule}"));
+    fail_on(
+      run,
+      host_id,
+      last_task,
+      &format!("invariant violated: {rule}"),
+    );
   }
 }
 
@@ -827,15 +833,20 @@ fn build_report(shared: &Shared) -> (Report, TraceLog) {
 }
 
 fn fail(run: &Run, task_id: u64, reason: &str) -> ! {
+  let hid = run.shared.with(|st| {
+    st.task_hosts
+      .get(&task_id)
+      .copied()
+      .unwrap_or(SCENARIO_HOST)
+  });
+  fail_on(run, hid, task_id, reason)
+}
+
+fn fail_on(run: &Run, host_id: u64, task_id: u64, reason: &str) -> ! {
   let note = run.shared.with(|st| {
     let mut out = String::new();
     let elapsed = st.now.saturating_sub(BOOT);
-    let hid = st
-      .task_hosts
-      .get(&task_id)
-      .copied()
-      .unwrap_or(SCENARIO_HOST);
-    let hname = host_name(st, hid);
+    let hname = host_name(st, host_id);
     let _ = writeln!(out, "agnostic-sim failure: {reason}");
     let _ = writeln!(
       out,

@@ -199,12 +199,7 @@ impl Host {
         let Some(h) = st.hosts.get_mut(&self.id) else {
           return Poll::Ready(());
         };
-        if !h.alive
-          && !st
-            .host_actions
-            .iter()
-            .any(|&(hid, act)| hid == self.id && act == HostAction::Start)
-        {
+        if !h.alive && !st.host_actions.iter().any(|&(hid, _)| hid == self.id) {
           return Poll::Ready(());
         }
         h.ended_wakers.push(cx.waker().clone());
