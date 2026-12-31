@@ -1,5 +1,5 @@
 use core::{
-  future::{Future, poll_fn},
+  future::poll_fn,
   pin::Pin,
   task::{Context, Poll, Waker},
   time::Duration,
@@ -684,8 +684,7 @@ impl TcpStream for SimTcpStream {
 
   async fn connect<A: ToSocketAddrs<Self::Runtime>>(addr: A) -> io::Result<Self> {
     let addrs = addr.to_socket_addrs().await?;
-    let run = current();
-    let shared = run.shared.clone();
+    let shared = current().shared.clone();
     let mut last_err = None;
     for target in addrs {
       match connect_one(&shared, target).await {
@@ -1005,7 +1004,20 @@ fn poll_read_id(
 ) -> Poll<io::Result<usize>> {
   let (poll, wakers, old_waker) = shared.with(|st| {
     let mut wakers = Vec::new();
-    let Some(ep) = st.net.tcp_endpoints.get_mut(&id) else {
+    let Some((read_open, peer_reset, timed_out, peer_fin, read_len, local_ip, peer_ip, peer_id)) =
+      st.net.tcp_endpoints.get(&id).map(|ep| {
+        (
+          ep.read_open,
+          ep.peer_reset,
+          ep.timed_out,
+          ep.peer_fin,
+          ep.read_buf.len(),
+          ep.local_addr.ip(),
+          ep.peer_addr.ip(),
+          ep.peer_id,
+        )
+      })
+    else {
       return (
         Poll::Ready(Err(io::Error::new(
           io::ErrorKind::NotConnected,
@@ -1016,12 +1028,14 @@ fn poll_read_id(
       );
     };
 
-    if !ep.read_open {
+    if !read_open {
       return (Poll::Ready(Ok(0)), wakers, None);
     }
 
-    if ep.peer_reset && (ep.read_buf.is_empty() || st.net.rst_discards_unread) {
-      if st.net.rst_discards_unread {
+    if peer_reset && (read_len == 0 || st.net.rst_discards_unread) {
+      if st.net.rst_discards_unread
+        && let Some(ep) = st.net.tcp_endpoints.get_mut(&id)
+      {
         ep.read_buf.clear();
       }
       return (
@@ -1034,7 +1048,7 @@ fn poll_read_id(
       );
     }
 
-    if ep.timed_out && ep.read_buf.is_empty() {
+    if timed_out && read_len == 0 {
       return (
         Poll::Ready(Err(io::Error::new(
           io::ErrorKind::TimedOut,
@@ -1045,26 +1059,25 @@ fn poll_read_id(
       );
     }
 
-    if !ep.read_buf.is_empty() {
-      let plan_rev = st.net.plan_for(ep.peer_addr.ip(), ep.local_addr.ip());
-      if plan_rev.cuts && !peek {
-        if st.net.link_rng.below(4) == 0 {
-          st.count("tcp read cut (Pending)");
-          cx.waker().wake_by_ref();
-          return (Poll::Pending, wakers, None);
-        }
+    if read_len > 0 {
+      let plan_rev = st.net.plan_for(peer_ip, local_ip);
+      if plan_rev.cuts && !peek && st.net.link_rng.below(4) == 0 {
+        st.count("tcp read cut (Pending)");
+        cx.waker().wake_by_ref();
+        return (Poll::Pending, wakers, None);
       }
 
       if buf.is_empty() {
         return (Poll::Ready(Ok(0)), wakers, None);
       }
 
-      let mut want = buf.len().min(ep.read_buf.len());
+      let mut want = buf.len().min(read_len);
       if plan_rev.cuts && !peek && want > 1 {
         want = 1 + (st.net.link_rng.below(want as u64) as usize);
         st.count("tcp short read");
       }
 
+      let ep = st.net.tcp_endpoints.get_mut(&id).unwrap();
       if peek {
         for (dst, &src) in buf[..want].iter_mut().zip(ep.read_buf.iter().take(want)) {
           *dst = src;
@@ -1073,7 +1086,6 @@ fn poll_read_id(
         for dst in &mut buf[..want] {
           *dst = ep.read_buf.pop_front().unwrap();
         }
-        let peer_id = ep.peer_id;
         if let Some(pid) = peer_id
           && let Some(peer) = st.net.tcp_endpoints.get_mut(&pid)
           && let Some(w) = peer.write_waker.take()
@@ -1085,11 +1097,17 @@ fn poll_read_id(
       return (Poll::Ready(Ok(want)), wakers, None);
     }
 
-    if ep.peer_fin {
+    if peer_fin {
       return (Poll::Ready(Ok(0)), wakers, None);
     }
 
-    let old = ep.read_waker.replace(cx.waker().clone());
+    let old = st
+      .net
+      .tcp_endpoints
+      .get_mut(&id)
+      .unwrap()
+      .read_waker
+      .replace(cx.waker().clone());
     (Poll::Pending, wakers, old)
   });
   drop(old_waker);
@@ -1744,13 +1762,16 @@ pub(crate) fn handle_tcp_down_timeout(
   stuck_since: Duration,
   wakers: &mut Vec<Waker>,
 ) {
-  let Some(ep) = st.net.tcp_endpoints.get_mut(&endpoint_id) else {
+  let Some((local_ip, peer_ip)) = st
+    .net
+    .tcp_endpoints
+    .get(&endpoint_id)
+    .filter(|ep| ep.write_stuck_since == Some(stuck_since))
+    .map(|ep| (ep.local_addr.ip(), ep.peer_addr.ip()))
+  else {
     return;
   };
-  if ep.write_stuck_since != Some(stuck_since) {
-    return;
-  }
-  let plan = st.net.plan_for(ep.local_addr.ip(), ep.peer_addr.ip());
+  let plan = st.net.plan_for(local_ip, peer_ip);
   if !plan.down {
     return;
   }
