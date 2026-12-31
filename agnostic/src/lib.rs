@@ -22,6 +22,10 @@ mod runtime {
     cfg_smol, cfg_tokio, cfg_unix, cfg_windows, time,
   };
 
+  #[cfg(feature = "random")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "random")))]
+  pub use agnostic_lite::RandomError;
+
   /// Runtime trait
   pub trait Runtime: RuntimeLite {
     /// The network abstraction for this runtime

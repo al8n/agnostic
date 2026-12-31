@@ -1,6 +1,6 @@
 [package]
 name = "agnostic-lite"
-version = "0.7.1"
+version = "0.7.2"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -22,6 +22,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["std"]
 alloc = []
 std = []
+random = ["dep:getrandom"]
 time = [
   "atomic-time",
   "paste",
@@ -72,6 +73,7 @@ wasm = { workspace = true, optional = true }
 [dependencies]
 atomic-time = { workspace = true, optional = true, default-features = false }
 futures-util = { workspace = true, default-features = false }
+getrandom = { version = "0.4", optional = true, default-features = false }
 pin-project-lite.workspace = true
 pin-project = "1"
 
