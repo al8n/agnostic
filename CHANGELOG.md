@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `LocalRuntimeLite::unix_time` returns the time since the Unix epoch (`Some` via `std::time::SystemTime` when `std` is enabled on targets with a system clock, `None` otherwise), allowing runtimes such as deterministic simulators to supply their own calendar.
 - Optional `random` feature (off by default, backed by `getrandom` with `default-features = false`) adding `RandomError` and `LocalRuntimeLite::fill_random` (also forwarded by `agnostic`'s `random` feature).
+- `LocalRuntimeLite::lookup` (behind `std`) resolves a `(host, port)` pair to socket addresses, defaulting to `std::net::ToSocketAddrs`, so runtimes such as deterministic simulators can intercept host lookups.
+
+## agnostic-net 0.4.4 - Unreleased
+
+### Changed
+- `ToSocketAddrs` for `str` and `(&str, u16)` now delegates hostname resolution inside `spawn_blocking` to `LocalRuntimeLite::lookup` instead of calling `std::net::ToSocketAddrs` directly.
 
 ## agnostic-net 0.4.3 - 2026-12-25
 

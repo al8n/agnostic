@@ -11,6 +11,8 @@ use agnostic_lite::RuntimeLite;
 
 use super::ToSocketAddrs;
 
+#[cfg(feature = "tokio")]
+mod lookup;
 mod tcp;
 mod udp;
 
