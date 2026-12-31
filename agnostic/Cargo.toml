@@ -20,6 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["std"]
 alloc = ["agnostic-lite/alloc"]
 std = ["agnostic-lite/std"]
+random = ["agnostic-lite/random"]
 
 process = ["std", "dep:agnostic-process"]
 net = ["std", "dep:agnostic-net"]
