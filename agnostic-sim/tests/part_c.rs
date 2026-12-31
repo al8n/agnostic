@@ -451,3 +451,27 @@ fn planted_mistake_host_assumes_farewell_survives_kill_found_within_1000_seeds()
     "host farewell relying on Drop under kill/cut_power must be caught within 1,000 seeds"
   );
 }
+
+#[test]
+fn host_reaches_itself_over_a_healthy_line_even_when_network_is_down() {
+  Sim::new(Options::new(712)).run(|world| async move {
+    world.set_plan(Plan::new().with_down(true));
+
+    let node = world.host("self-node", || async {
+      let ln = SimTcpListener::bind("0.0.0.0:7200").await.unwrap();
+      let addr = ln.local_addr().unwrap();
+      let server = SimRuntime::spawn(async move {
+        let (mut s, _) = ln.accept().await.unwrap();
+        s.write_all(b"hi").await.unwrap();
+      });
+      let mut c = SimTcpStream::connect(addr).await.unwrap();
+      let mut buf = [0u8; 2];
+      c.read_exact(&mut buf).await.unwrap();
+      assert_eq!(&buf, b"hi");
+      server.await.unwrap();
+    });
+
+    node.ended().await;
+    assert!(world.living().is_empty());
+  });
+}
