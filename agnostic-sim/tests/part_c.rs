@@ -9,7 +9,7 @@ use std::{
   },
 };
 
-use agnostic_lite::{JoinHandle, RuntimeLite};
+use agnostic_lite::{JoinHandle, LocalRuntimeLite, RuntimeLite};
 use agnostic_net::{Net, TcpListener, TcpStream, UdpSocket};
 use agnostic_sim::{
   Options, Plan, Sim, SimNet, SimRuntime, SimTcpListener, SimTcpStream, SimUdpSocket, same, seeds,
