@@ -48,10 +48,13 @@ fn tcp_echo_and_split_reunite_and_tokio_io() {
 
     let mut client = <SimNet as Net>::TcpStream::connect(addr).await.unwrap();
     // Exercise tokio::io::AsyncWrite + AsyncRead too.
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    client.write_all(b"hello world").await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut client, b"hello world")
+      .await
+      .unwrap();
     let mut got = Vec::new();
-    client.read_to_end(&mut got).await.unwrap();
+    tokio::io::AsyncReadExt::read_to_end(&mut client, &mut got)
+      .await
+      .unwrap();
     assert_eq!(got, b"echo:hello world");
     server.await.unwrap();
   });
@@ -640,7 +643,7 @@ fn planted_mistake_octets_lost_in_select_found_within_1000_seeds() {
           match select(read_fut, tick_fut).await {
             Either::Left((Ok(()), _)) => got.extend_from_slice(&chunk),
             Either::Left((Err(_), _)) => break,
-            Either::Right(((), _)) => {}
+            Either::Right((_, _)) => {}
           }
         }
         sender.await.unwrap();
