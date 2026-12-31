@@ -304,7 +304,7 @@ fn spawn_local_works_and_can_be_disabled_for_smol_compatibility() {
 
   let res = catch_unwind(|| {
     Sim::new(Options::new(13).with_local_tasks(false)).run(|_| async {
-      let _ = SimRuntime::spawn_local(async {});
+      drop(SimRuntime::spawn_local(async {}));
     });
   });
   assert!(res.is_err(), "spawn_local must panic when disabled");
@@ -509,11 +509,11 @@ fn planted_mistake_dropped_handle_instead_of_detached_found_within_1000_seeds() 
       Sim::new(Options::new(seed)).run(|_| async {
         let done = Arc::new(AtomicBool::new(false));
         let done2 = done.clone();
-        // Bug: forgot `.detach()`.
-        let _handle = SimRuntime::spawn(async move {
+        // Bug: forgot `.detach()`, dropping the handle immediately.
+        drop(SimRuntime::spawn(async move {
           SimRuntime::sleep(Duration::from_millis(5)).await;
           done2.store(true, Ordering::SeqCst);
-        });
+        }));
         SimRuntime::sleep(Duration::from_millis(50)).await;
         assert!(done.load(Ordering::SeqCst), "background task never ran");
       });
