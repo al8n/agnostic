@@ -791,7 +791,7 @@ fn list_waiting(run: &Run, include_main: bool) -> String {
   run.shared.with(|st| {
     for (&id, task) in run.tasks.borrow().iter() {
       let hname = host_name(st, task.host_id);
-      parts.push(format!("task {id} ({}, host={hname})", task.kind));
+      parts.push(format!("task {id} ({}) [host={hname}]", task.kind));
     }
     for (&id, (hid, _)) in run.closures.borrow().iter() {
       let hname = host_name(st, *hid);
