@@ -16,9 +16,12 @@ use std::{
 };
 
 use crate::{
+  net::NetEvent,
   options::Options,
   rng::{between, nanos},
   task::SimJoinError,
+  tcp::{handle_tcp_connect, handle_tcp_deliver, handle_tcp_down_timeout, wake_all},
+  udp::{handle_udp_deliver, handle_udp_refused},
   world::{BOOT, Due, MAIN, Note, Run, Shared, Task, World, enter, leave, lock, panic_message},
 };
 
@@ -400,6 +403,46 @@ fn process_due(run: &Run) {
         if let Some(publish) = publish {
           publish();
         }
+      }
+      Due::Net(event) => {
+        let wakers = run.shared.with(|st| {
+          let mut wakers = Vec::new();
+          match event {
+            NetEvent::TcpConnect {
+              attempt_id,
+              client_addr,
+              target,
+              retries_left,
+            } => handle_tcp_connect(
+              st,
+              attempt_id,
+              client_addr,
+              target,
+              retries_left,
+              &mut wakers,
+            ),
+            NetEvent::TcpDeliver {
+              src_id,
+              dst_id,
+              segment,
+              wire_len,
+            } => handle_tcp_deliver(st, src_id, dst_id, segment, wire_len, &mut wakers),
+            NetEvent::TcpDownTimeout {
+              endpoint_id,
+              stuck_since,
+            } => handle_tcp_down_timeout(st, endpoint_id, stuck_since, &mut wakers),
+            NetEvent::UdpDeliver {
+              src_id,
+              from,
+              to,
+              data,
+              ecn,
+            } => handle_udp_deliver(st, src_id, from, to, data, ecn, &mut wakers),
+            NetEvent::UdpRefused { src_id } => handle_udp_refused(st, src_id, &mut wakers),
+          }
+          wakers
+        });
+        wake_all(wakers);
       }
     }
     drain_cancels(run);

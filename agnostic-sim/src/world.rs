@@ -13,9 +13,11 @@ use std::{
 };
 
 use crate::{
+  net::{NetEvent, NetState, Plan},
   options::Options,
   rng::{Dice, Digest, Xoshiro, between, nanos},
   task::SimJoinError,
+  tcp::flush_down_segments_locked,
 };
 
 /// A run begins with the machine up for a day, or an `Instant` an hour ago would not exist.
@@ -53,6 +55,8 @@ pub(crate) enum Note {
   Jump,
   Panic(u64),
   Refused,
+  NetAccept(u64),
+  UdpSend(usize),
 }
 
 impl fmt::Display for Note {
@@ -69,6 +73,8 @@ impl fmt::Display for Note {
       Self::Jump => f.write_str("the clock jumped to what is due next"),
       Self::Panic(id) => write!(f, "task {id} panicked, and the panic was caught"),
       Self::Refused => f.write_str("fill_random was refused"),
+      Self::NetAccept(id) => write!(f, "tcp connection {id} accepted"),
+      Self::UdpSend(len) => write!(f, "udp sent {len} octets"),
     }
   }
 }
@@ -78,6 +84,7 @@ pub(crate) enum Due {
   Timer(Waker),
   Begin(u64),
   Done(u64),
+  Net(NetEvent),
 }
 
 pub(crate) struct Woken {
@@ -117,6 +124,7 @@ pub(crate) struct State {
   pub(crate) longest_wait: Duration,
   pub(crate) faults: BTreeMap<&'static str, u64>,
   pub(crate) record: Option<Vec<(u64, Duration, &'static str, u64)>>,
+  pub(crate) net: NetState,
   pub(crate) over: bool,
 }
 
@@ -165,6 +173,7 @@ impl State {
       longest_wait: Duration::ZERO,
       faults: BTreeMap::new(),
       record: record.then(Vec::new),
+      net: NetState::new(seed),
       over: false,
     };
     let weight = state.draw_weight();
@@ -474,6 +483,33 @@ impl World {
   /// With `true`, `fill_random` fails from now on.
   pub fn no_chance(&self, refused: bool) {
     self.shared.with(|st| st.no_chance = refused);
+  }
+
+  /// Sets the default fault/timing [`Plan`] for every simulated link.
+  pub fn set_plan(&self, plan: Plan) {
+    self.shared.with(|st| {
+      st.net.default_plan = plan;
+      st.net.links.clear();
+      flush_down_segments_locked(st, None, None);
+    });
+  }
+
+  /// Sets the directional [`Plan`] for packets travelling from `from` to `to`.
+  pub fn set_plan_between_addrs(&self, from: std::net::IpAddr, to: std::net::IpAddr, plan: Plan) {
+    self.shared.with(|st| {
+      st.net.links.insert((from, to), plan);
+      flush_down_segments_locked(st, Some(from), Some(to));
+    });
+  }
+
+  /// Restores healthy links everywhere and allows `fill_random` again.
+  pub fn heal(&self) {
+    self.shared.with(|st| {
+      st.no_chance = false;
+      st.net.default_plan = Plan::new();
+      st.net.links.clear();
+      flush_down_segments_locked(st, None, None);
+    });
   }
 
   /// The steps so far.

@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - New `agnostic-sim` crate providing a deterministic single-threaded simulated runtime (`SimRuntime`, `Sim`, `Options`, `World`, `Dice`, `Report`, `same`, `seeds`) with seeded task scheduling, monotonic and calendar clocks, deterministic `fill_random`, bounded `spawn_blocking` concurrency, and tokio/smol dropped-handle drawing.
+- Simulated network stack (`SimNet`, `Plan`, `SimTcpListener`, `SimTcpStream`, `SimOwnedReadHalf`, `SimOwnedWriteHalf`, `SimUdpSocket`, `Message`, `Received`, `Ecn`) with directional link fault plans (delay, loss, copies, bit flips, ECN marking, MTU, rate, buffer, short cuts, stalls, resets, link down) and QUIC-style UDP `bind_group`/GSO/ECN helpers.
 
 ## agnostic-net 0.4.3 - 2026-12-25
 

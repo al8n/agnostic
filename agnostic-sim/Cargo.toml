@@ -16,9 +16,12 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 agnostic-lite = { workspace = true, features = ["std", "time", "random"] }
+agnostic-net = { workspace = true, features = ["std", "tokio-io"] }
 futures-util.workspace = true
 pin-project-lite.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
 agnostic-lite = { workspace = true, features = ["std", "time", "random", "test", "tokio", "smol"] }
+agnostic-net = { workspace = true, features = ["std", "tokio", "smol"] }
 tokio = { workspace = true, features = ["full"] }

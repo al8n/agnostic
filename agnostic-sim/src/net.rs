@@ -1,0 +1,574 @@
+use core::{ops::Range, time::Duration};
+use std::{
+  collections::{BTreeMap, VecDeque},
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  sync::OnceLock,
+  task::Waker,
+};
+
+use crate::rng::{Dice, Xoshiro, between, nanos};
+
+/// Dummy OS listener backing the `AsFd` / `AsSocket` trait bounds on simulated sockets.
+/// Options set on it have no effect; reading/writing it is unsupported.
+pub(crate) fn dummy_listener() -> &'static std::net::TcpListener {
+  static DUMMY: OnceLock<std::net::TcpListener> = OnceLock::new();
+  DUMMY.get_or_init(|| {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+      .expect("failed to bind process-wide dummy listener for agnostic-sim")
+  })
+}
+
+/// Explicit Congestion Notification codepoint on a simulated datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ecn {
+  /// Non-ECT (`0b00`).
+  NonEct,
+  /// ECT(1) (`0b01`).
+  Ect1,
+  /// ECT(0) (`0b10`).
+  Ect0,
+  /// Congestion Experienced (`0b11`).
+  Ce,
+}
+
+/// Fault and timing plan for one direction of a simulated network link.
+///
+/// [`Plan::new`] produces a good link: 0.1 to 0.3 ms latency and no faults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+  pub(crate) delay: Range<Duration>,
+  pub(crate) loss: u16,
+  pub(crate) copies: u16,
+  pub(crate) flipped_bits: u16,
+  pub(crate) ecn_marks: u16,
+  pub(crate) mtu: usize,
+  pub(crate) rate: u64,
+  pub(crate) buffer: usize,
+  pub(crate) cuts: bool,
+  pub(crate) stalls_ppm: u32,
+  pub(crate) stall_duration: Range<Duration>,
+  pub(crate) resets_ppm: u32,
+  pub(crate) down: bool,
+}
+
+impl Default for Plan {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl Plan {
+  /// A healthy link: 0.1 to 0.3 ms one-way delay, 64 KiB stream buffer, 1500 B MTU, and no faults.
+  pub fn new() -> Self {
+    Self {
+      delay: Duration::from_micros(100)..Duration::from_micros(300),
+      loss: 0,
+      copies: 0,
+      flipped_bits: 0,
+      ecn_marks: 0,
+      mtu: 65_535,
+      rate: 0,
+      buffer: 64 * 1024,
+      cuts: false,
+      stalls_ppm: 0,
+      stall_duration: Duration::ZERO..Duration::ZERO,
+      resets_ppm: 0,
+      down: false,
+    }
+  }
+
+  /// Draws a random plan from `dice`. Each fault kind is enabled with 50% probability, with
+  /// strength drawn on a logarithmic scale so some runs stress one fault heavily and leave others
+  /// quiet. Flipped bits are never drawn automatically.
+  pub fn draw(dice: &mut Dice) -> Self {
+    let mut plan = Self::new();
+
+    if dice.below(2) == 1 {
+      let base_us = log_draw(dice, 100, 150_000);
+      let jitter_us = log_draw(dice, 10, base_us.max(100));
+      plan.delay = Duration::from_micros(base_us)..Duration::from_micros(base_us + jitter_us);
+    }
+    if dice.below(2) == 1 {
+      plan.loss = log_draw(dice, 1, 250) as u16;
+    }
+    if dice.below(2) == 1 {
+      plan.copies = log_draw(dice, 1, 150) as u16;
+    }
+    if dice.below(2) == 1 {
+      plan.ecn_marks = log_draw(dice, 1, 500) as u16;
+    }
+    if dice.below(2) == 1 {
+      plan.mtu = [1200, 1280, 1400, 1500, 4096][dice.below(5) as usize];
+    }
+    if dice.below(2) == 1 {
+      plan.rate = log_draw(dice, 32 * 1024, 50 * 1024 * 1024);
+    }
+    if dice.below(2) == 1 {
+      plan.buffer = log_draw(dice, 1024, 256 * 1024) as usize;
+    }
+    if dice.below(2) == 1 {
+      plan.cuts = true;
+    }
+    if dice.below(2) == 1 {
+      plan.stalls_ppm = log_draw(dice, 500, 80_000) as u32;
+      let lo_ms = log_draw(dice, 5, 200);
+      let hi_ms = lo_ms + log_draw(dice, 10, 2_000);
+      plan.stall_duration = Duration::from_millis(lo_ms)..Duration::from_millis(hi_ms);
+    }
+    if dice.below(2) == 1 {
+      plan.resets_ppm = log_draw(dice, 100, 25_000) as u32;
+    }
+    plan
+  }
+
+  /// One-way latency range for each stream piece or datagram.
+  pub fn with_delay(mut self, each: Range<Duration>) -> Self {
+    self.delay = each;
+    self
+  }
+
+  /// Loss rate in per-mille (`0..=1000`): datagrams are dropped; stream pieces suffer
+  /// exponential retransmission backoff (`0.2s`, `0.6s`, `1.4s`, …).
+  pub fn with_loss(mut self, per_mille: u16) -> Self {
+    self.loss = per_mille.min(1000);
+    self
+  }
+
+  /// Datagram duplication rate in per-mille (`0..=1000`).
+  pub fn with_copies(mut self, per_mille: u16) -> Self {
+    self.copies = per_mille.min(1000);
+    self
+  }
+
+  /// Datagram bit-flip rate in per-mille (`0..=1000`). Never drawn by [`Plan::draw`].
+  pub fn with_flipped_bits(mut self, per_mille: u16) -> Self {
+    self.flipped_bits = per_mille.min(1000);
+    self
+  }
+
+  /// Rate in per-mille (`0..=1000`) at which ECT-capable datagrams are marked CE.
+  pub fn with_ecn_marks(mut self, per_mille: u16) -> Self {
+    self.ecn_marks = per_mille.min(1000);
+    self
+  }
+
+  /// Maximum datagram payload length in octets; longer datagrams are silently dropped.
+  pub fn with_mtu(mut self, octets: usize) -> Self {
+    self.mtu = octets;
+    self
+  }
+
+  /// Throughput cap in octets per second (`0` means unlimited).
+  pub fn with_rate(mut self, octets_per_second: u64) -> Self {
+    self.rate = octets_per_second;
+    self
+  }
+
+  /// Stream receive-buffer capacity in octets.
+  pub fn with_buffer(mut self, octets: usize) -> Self {
+    self.buffer = octets.max(1);
+    self
+  }
+
+  /// When `true`, TCP reads and writes are cut to partial chunks and 1 in 4 calls return
+  /// `Poll::Pending` after self-waking.
+  pub fn with_cuts(mut self, on: bool) -> Self {
+    self.cuts = on;
+    self
+  }
+
+  /// Temporary link stalls: probability in parts per million (`0..=1_000_000`) and duration range.
+  pub fn with_stalls(mut self, per_million: u32, each: Range<Duration>) -> Self {
+    self.stalls_ppm = per_million.min(1_000_000);
+    self.stall_duration = each;
+    self
+  }
+
+  /// Spurious mid-stream resets in parts per million (`0..=1_000_000`).
+  pub fn with_resets(mut self, per_million: u32) -> Self {
+    self.resets_ppm = per_million.min(1_000_000);
+    self
+  }
+
+  /// Marks this direction of the link as completely down (partitioned).
+  pub fn with_down(mut self, down: bool) -> Self {
+    self.down = down;
+    self
+  }
+}
+
+fn log_draw(dice: &mut Dice, min: u64, max: u64) -> u64 {
+  if max <= min {
+    return min;
+  }
+  let span_bits = 64 - (max - min).leading_zeros();
+  let bucket = dice.below(u64::from(span_bits.max(1)));
+  let hi = (1u64.checked_shl(bucket as u32).unwrap_or(u64::MAX)).min(max - min);
+  let lo = if bucket == 0 {
+    0
+  } else {
+    (1u64 << (bucket - 1)).min(hi)
+  };
+  min + lo + dice.below(hi - lo + 1)
+}
+
+pub(crate) const DEFAULT_BACKLOG: usize = 128;
+pub(crate) const DEFAULT_UDP_QUEUE_BYTES: usize = 256 * 1024;
+const EPHEMERAL_START: u16 = 32_768;
+const EPHEMERAL_SPAN: u64 = 32_768;
+
+/// An inbound TCP connection waiting in a listener's accept queue.
+pub(crate) struct PendingAccept {
+  pub(crate) server_stream_id: u64,
+  pub(crate) peer_addr: SocketAddr,
+}
+
+pub(crate) struct ListenerState {
+  pub(crate) addr: SocketAddr,
+  pub(crate) ttl: u32,
+  pub(crate) ref_count: usize,
+  pub(crate) closed: bool,
+  pub(crate) backlog: usize,
+  pub(crate) queue: VecDeque<PendingAccept>,
+  pub(crate) accept_waker: Option<Waker>,
+}
+
+/// What a single TCP stream endpoint owns.
+pub(crate) struct Endpoint {
+  #[allow(dead_code)]
+  pub(crate) id: u64,
+  pub(crate) peer_id: Option<u64>,
+  pub(crate) local_addr: SocketAddr,
+  pub(crate) peer_addr: SocketAddr,
+  pub(crate) refs: usize,
+  pub(crate) read_open: bool,
+  pub(crate) write_open: bool,
+  pub(crate) peer_fin: bool,
+  pub(crate) peer_reset: bool,
+  pub(crate) reset_error_delivered: bool,
+  pub(crate) timed_out: bool,
+  pub(crate) read_buf: VecDeque<u8>,
+  /// Bytes still in transit toward our peer (counts against peer's receive buffer).
+  pub(crate) in_flight_out: usize,
+  /// When the first unacknowledged byte was sent while the link was down.
+  pub(crate) write_stuck_since: Option<Duration>,
+  pub(crate) down_timeout: Duration,
+  /// Time until which this endpoint's outgoing direction is serialized/stalled.
+  pub(crate) send_busy_until: Duration,
+  /// Monotonic arrival floor for stream pieces so TCP never reorders bytes.
+  pub(crate) last_send_arrival: Duration,
+  pub(crate) read_waker: Option<Waker>,
+  pub(crate) write_waker: Option<Waker>,
+  pub(crate) ttl: u32,
+  pub(crate) nodelay: bool,
+  pub(crate) linger: Option<Duration>,
+  pub(crate) only_v6: bool,
+  pub(crate) held_while_down: Vec<TcpSegment>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TcpSegment {
+  Data(Vec<u8>),
+  Fin,
+  Reset,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectOutcome {
+  pub(crate) result: Option<Result<u64, std::io::ErrorKind>>,
+  pub(crate) waker: Option<Waker>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InboundDatagram {
+  pub(crate) data: Vec<u8>,
+  pub(crate) from: SocketAddr,
+  pub(crate) to: SocketAddr,
+  pub(crate) ecn: Option<Ecn>,
+}
+
+pub(crate) struct UdpState {
+  #[allow(dead_code)]
+  pub(crate) id: u64,
+  pub(crate) addr: SocketAddr,
+  pub(crate) connected: Option<SocketAddr>,
+  #[allow(dead_code)]
+  pub(crate) group_id: Option<u64>,
+  pub(crate) ref_count: usize,
+  pub(crate) closed: bool,
+  pub(crate) recv_buf: VecDeque<InboundDatagram>,
+  pub(crate) recv_bytes: usize,
+  pub(crate) recv_cap: usize,
+  pub(crate) send_cap: usize,
+  pub(crate) pending_err: Option<std::io::ErrorKind>,
+  pub(crate) recv_waker: Option<Waker>,
+  pub(crate) send_waker: Option<Waker>,
+  pub(crate) ttl: u32,
+  pub(crate) broadcast: bool,
+  pub(crate) only_v6: bool,
+}
+
+/// Network events delivered by the simulator's central event queue.
+pub(crate) enum NetEvent {
+  /// A TCP `connect()` attempt completes (or retries when backlog was full).
+  TcpConnect {
+    attempt_id: u64,
+    client_addr: SocketAddr,
+    target: SocketAddr,
+    retries_left: u8,
+  },
+  /// A TCP segment arrives at `dst_id`.
+  TcpDeliver {
+    src_id: u64,
+    dst_id: u64,
+    segment: TcpSegment,
+    /// Bytes credited back to `src_id.in_flight_out`.
+    wire_len: usize,
+  },
+  /// A TCP write-timeout fires while the link has remained down for too long.
+  TcpDownTimeout {
+    endpoint_id: u64,
+    stuck_since: Duration,
+  },
+  /// A UDP datagram arrives at `to`.
+  UdpDeliver {
+    src_id: u64,
+    from: SocketAddr,
+    to: SocketAddr,
+    data: Vec<u8>,
+    ecn: Option<Ecn>,
+  },
+  /// Delayed ICMP Port Unreachable error back to a connected UDP sender.
+  UdpRefused { src_id: u64 },
+}
+
+pub(crate) struct NetState {
+  pub(crate) default_plan: Plan,
+  pub(crate) links: BTreeMap<(IpAddr, IpAddr), Plan>,
+  pub(crate) tcp_listeners: BTreeMap<u64, ListenerState>,
+  pub(crate) tcp_bind_index: BTreeMap<SocketAddr, u64>,
+  pub(crate) tcp_endpoints: BTreeMap<u64, Endpoint>,
+  pub(crate) tcp_connects: BTreeMap<u64, ConnectOutcome>,
+  pub(crate) udp_sockets: BTreeMap<u64, UdpState>,
+  /// Bind index: supports SO_REUSEPORT groups (`Vec<u64>` of socket IDs sharing `addr`).
+  pub(crate) udp_bind_index: BTreeMap<SocketAddr, Vec<u64>>,
+  /// Tracks `(local_addr, proto)` ephemeral allocations so ports are not reused while live.
+  pub(crate) tcp_in_use: BTreeMap<SocketAddr, usize>,
+  /// Seed-drawn system behaviour: whether unread bytes are lost on RST.
+  pub(crate) rst_discards_unread: bool,
+  /// Seed-drawn system behaviour: whether a connected UDP socket hears Port Unreachable.
+  pub(crate) udp_hears_refused: bool,
+  pub(crate) link_rng: Xoshiro,
+}
+
+impl NetState {
+  pub(crate) fn new(seed: u64) -> Self {
+    let mut link_rng = Xoshiro::stream(seed, 6);
+    let rst_discards_unread = link_rng.below(2) == 1;
+    let udp_hears_refused = link_rng.below(2) == 1;
+    Self {
+      default_plan: Plan::new(),
+      links: BTreeMap::new(),
+      tcp_listeners: BTreeMap::new(),
+      tcp_bind_index: BTreeMap::new(),
+      tcp_endpoints: BTreeMap::new(),
+      tcp_connects: BTreeMap::new(),
+      udp_sockets: BTreeMap::new(),
+      udp_bind_index: BTreeMap::new(),
+      tcp_in_use: BTreeMap::new(),
+      rst_discards_unread,
+      udp_hears_refused,
+      link_rng,
+    }
+  }
+
+  /// Resolves the active [`Plan`] from `from` to `to`.
+  /// Loopback / self-traffic uses a healthy [`Plan::new()`] unless the user explicitly installed
+  /// a link plan for `(from, to)` or a global default plan.
+  pub(crate) fn plan_for(&self, from: IpAddr, to: IpAddr) -> Plan {
+    if let Some(plan) = self.links.get(&(from, to)) {
+      return plan.clone();
+    }
+    self.default_plan.clone()
+  }
+
+  pub(crate) fn alloc_tcp_ephemeral(&mut self, ip: IpAddr) -> Option<SocketAddr> {
+    let start = self.link_rng.below(EPHEMERAL_SPAN) as u16;
+    for offset in 0..EPHEMERAL_SPAN as u16 {
+      let port = EPHEMERAL_START.wrapping_add(start.wrapping_add(offset) % (EPHEMERAL_SPAN as u16));
+      let addr = SocketAddr::new(ip, port);
+      if !self.tcp_in_use.contains_key(&addr) && !self.tcp_bind_index.contains_key(&addr) {
+        self.tcp_in_use.insert(addr, 1);
+        return Some(addr);
+      }
+    }
+    None
+  }
+
+  pub(crate) fn release_tcp_addr(&mut self, addr: SocketAddr) {
+    if let Some(c) = self.tcp_in_use.get_mut(&addr) {
+      *c = c.saturating_sub(1);
+      if *c == 0 {
+        self.tcp_in_use.remove(&addr);
+      }
+    }
+  }
+
+  pub(crate) fn alloc_udp_port(&mut self, ip: IpAddr) -> Option<u16> {
+    let start = self.link_rng.below(EPHEMERAL_SPAN) as u16;
+    for offset in 0..EPHEMERAL_SPAN as u16 {
+      let port = EPHEMERAL_START.wrapping_add(start.wrapping_add(offset) % (EPHEMERAL_SPAN as u16));
+      let addr = SocketAddr::new(ip, port);
+      if !self.udp_bind_index.contains_key(&addr) {
+        return Some(port);
+      }
+    }
+    None
+  }
+
+  pub(crate) fn find_tcp_listener(&self, target: SocketAddr) -> Option<u64> {
+    if let Some(&id) = self.tcp_bind_index.get(&target) {
+      return Some(id);
+    }
+    let wildcard = match target.ip() {
+      IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), target.port()),
+      IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), target.port()),
+    };
+    self.tcp_bind_index.get(&wildcard).copied()
+  }
+
+  pub(crate) fn find_udp_target(&self, from: SocketAddr, target: SocketAddr) -> Option<u64> {
+    let list = self.udp_bind_index.get(&target).or_else(|| {
+      let wildcard = match target.ip() {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), target.port()),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), target.port()),
+      };
+      self.udp_bind_index.get(&wildcard)
+    })?;
+    if list.is_empty() {
+      return None;
+    }
+    if list.len() == 1 {
+      return Some(list[0]);
+    }
+    // Deterministic hash of sender address so one sender always reaches the same group member.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    match from.ip() {
+      IpAddr::V4(v4) => {
+        for b in v4.octets() {
+          h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+      }
+      IpAddr::V6(v6) => {
+        for b in v6.octets() {
+          h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+      }
+    }
+    for b in from.port().to_le_bytes() {
+      h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    Some(list[(h as usize) % list.len()])
+  }
+
+  /// Draws a one-way travel duration from `plan`.
+  pub(crate) fn draw_delay(&mut self, plan: &Plan) -> Duration {
+    between(&mut self.link_rng, plan.delay.clone())
+  }
+
+  /// Draws a TCP write-timeout duration when a link stays down (`10s..15min`).
+  pub(crate) fn draw_down_timeout(&mut self) -> Duration {
+    between(
+      &mut self.link_rng,
+      Duration::from_secs(10)..Duration::from_secs(15 * 60),
+    )
+  }
+
+  /// Computes transmission time for `len` bytes under `plan.rate`, plus optional stall & loss
+  /// retransmission backoff for TCP.
+  pub(crate) fn draw_tcp_flight(
+    &mut self,
+    plan: &Plan,
+    now: Duration,
+    len: usize,
+    busy_until: &mut Duration,
+    faults: &mut BTreeMap<&'static str, u64>,
+  ) -> Duration {
+    let mut base = (*busy_until).max(now);
+    if plan.rate > 0 && len > 0 {
+      let tx_ns = (u128::from(len as u64) * 1_000_000_000) / u128::from(plan.rate);
+      base = base.saturating_add(Duration::from_nanos(
+        u64::try_from(tx_ns).unwrap_or(u64::MAX),
+      ));
+    }
+    if plan.stalls_ppm > 0 && self.link_rng.below(1_000_000) < u64::from(plan.stalls_ppm) {
+      let stall = between(&mut self.link_rng, plan.stall_duration.clone());
+      base = base.saturating_add(stall);
+      *faults.entry("link stalled").or_insert(0) += 1;
+    }
+    *busy_until = base;
+
+    let mut arrival = base.saturating_add(self.draw_delay(plan));
+    if plan.loss > 0 {
+      let mut backoff_ms: u64 = 200;
+      let mut drops = 0u32;
+      while drops < 6 && self.link_rng.below(1000) < u64::from(plan.loss) {
+        arrival = arrival.saturating_add(Duration::from_millis(backoff_ms));
+        backoff_ms = backoff_ms.saturating_mul(2).saturating_add(200);
+        drops += 1;
+        *faults.entry("tcp segment retransmitted").or_insert(0) += 1;
+      }
+    }
+    arrival
+  }
+
+  /// Resolves a connect destination IP: `0.0.0.0` maps to `127.0.0.1`, `::` maps to `::1`.
+  pub(crate) fn canonical_target(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+      IpAddr::V4(v4) if v4.is_unspecified() => {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
+      }
+      IpAddr::V6(v6) if v6.is_unspecified() => {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
+      }
+      _ => addr,
+    }
+  }
+
+  /// Default local IP chosen when connecting to `target`.
+  pub(crate) fn default_local_ip(target: SocketAddr) -> IpAddr {
+    match target.ip() {
+      IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+      IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    }
+  }
+
+  /// Feeds a compact fingerprint of `addr` into `digest`.
+  pub(crate) fn digest_addr(digest: &mut crate::rng::Digest, tag: u8, addr: SocketAddr) {
+    digest.feed(tag, u64::from(addr.port()));
+    match addr.ip() {
+      IpAddr::V4(v4) => digest.bytes(&v4.octets()),
+      IpAddr::V6(v6) => digest.bytes(&v6.octets()),
+    }
+  }
+
+  /// Draws connect-timeout duration (`20s..130s`) when the link is down.
+  pub(crate) fn draw_connect_timeout(&mut self) -> Duration {
+    between(
+      &mut self.link_rng,
+      Duration::from_secs(20)..Duration::from_secs(130),
+    )
+  }
+
+  /// Draws recovery delay (`0.2s..60s`) when a down link comes back up.
+  pub(crate) fn draw_recovery_delay(&mut self) -> Duration {
+    between(
+      &mut self.link_rng,
+      Duration::from_millis(200)..Duration::from_secs(60),
+    )
+  }
+
+  pub(crate) fn digest_time(digest: &mut crate::rng::Digest, tag: u8, d: Duration) {
+    digest.feed(tag, nanos(d));
+  }
+}
