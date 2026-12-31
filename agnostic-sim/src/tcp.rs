@@ -18,12 +18,13 @@ use agnostic_net::{
 use futures_util::stream::Stream;
 
 use crate::{
+  host::{current_host_id, host_default_ip, host_is_silent, resolve_bind_addr},
   net::{
     ConnectOutcome, DEFAULT_BACKLOG, Endpoint, ListenerState, NetEvent, NetState, PendingAccept,
     TcpSegment, dummy_listener,
   },
   runtime::SimRuntime,
-  world::{Due, Note, Shared, State, current},
+  world::{Due, Note, SCENARIO_HOST, Shared, State, current},
 };
 
 #[cfg(unix)]
@@ -224,10 +225,12 @@ impl TcpListener for SimTcpListener {
   async fn bind<A: ToSocketAddrs<Self::Runtime>>(addr: A) -> io::Result<Self> {
     let addrs = addr.to_socket_addrs().await?;
     let run = current();
+    let host_id = current_host_id();
     let shared = run.shared.clone();
     let mut last_err = None;
-    for candidate in addrs {
+    for raw_candidate in addrs {
       let bound = shared.with(|st| {
+        let candidate = resolve_bind_addr(st, host_id, raw_candidate);
         let actual_addr = if candidate.port() == 0 {
           let Some(ephemeral) = st.net.alloc_tcp_ephemeral(candidate.ip()) else {
             return Err(io::Error::new(
@@ -251,6 +254,7 @@ impl TcpListener for SimTcpListener {
         st.net.tcp_listeners.insert(
           id,
           ListenerState {
+            host_id,
             addr: actual_addr,
             ttl: 64,
             ref_count: 1,
@@ -896,9 +900,21 @@ fn endpoint_peer_addr(shared: &Shared, id: u64) -> io::Result<SocketAddr> {
 }
 
 async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result<SimTcpStream> {
-  let target = NetState::canonical_target(raw_target);
+  let client_host_id = current_host_id();
   let attempt_id = shared.with(|st| {
-    let local_ip = NetState::default_local_ip(target);
+    let target = if raw_target.ip().is_unspecified() && client_host_id != SCENARIO_HOST {
+      SocketAddr::new(
+        host_default_ip(st, client_host_id, raw_target.is_ipv6()),
+        raw_target.port(),
+      )
+    } else {
+      NetState::canonical_target(raw_target)
+    };
+    let local_ip = if client_host_id != SCENARIO_HOST {
+      host_default_ip(st, client_host_id, target.is_ipv6())
+    } else {
+      NetState::default_local_ip(target)
+    };
     let Some(client_addr) = st.net.alloc_tcp_ephemeral(local_ip) else {
       return Err(io::Error::new(
         io::ErrorKind::AddrNotAvailable,
@@ -915,7 +931,12 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
     );
     let plan_fwd = st.net.plan_for(client_addr.ip(), target.ip());
     let plan_rev = st.net.plan_for(target.ip(), client_addr.ip());
-    let delay = if plan_fwd.down || plan_rev.down {
+    let target_dark = st
+      .ip_to_host
+      .get(&target.ip())
+      .and_then(|hid| st.hosts.get(hid))
+      .is_some_and(|h| h.dead_silently);
+    let delay = if plan_fwd.down || plan_rev.down || target_dark {
       st.count("connect timed out (link down)");
       st.net.draw_connect_timeout()
     } else {
@@ -929,6 +950,7 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
       key,
       Due::Net(NetEvent::TcpConnect {
         attempt_id,
+        client_host_id,
         client_addr,
         target,
         retries_left: 3,
@@ -1265,19 +1287,27 @@ fn poll_write_id(
         schedule_segment_locked(st, id, pid, TcpSegment::Data(piece), take);
       }
     } else {
-      // Peer already gone: the first write succeeds, and a reset arrives one RTT later.
-      let rtt = st.net.draw_delay(&plan).saturating_mul(2);
-      let at = st.now.saturating_add(rtt);
-      let key = (at, st.next_id());
-      st.due.insert(
-        key,
-        Due::Net(NetEvent::TcpDeliver {
-          src_id: 0,
-          dst_id: id,
-          segment: TcpSegment::Reset,
-          wire_len: 0,
-        }),
-      );
+      // Peer already gone: if the remote host is powered off (cut_power), nobody answers; once it
+      // restarts (or on normal close), a reset arrives one RTT later.
+      let peer_dark = st
+        .ip_to_host
+        .get(&peer_ip)
+        .and_then(|hid| st.hosts.get(hid))
+        .is_some_and(|h| h.dead_silently);
+      if !peer_dark {
+        let rtt = st.net.draw_delay(&plan).saturating_mul(2);
+        let at = st.now.saturating_add(rtt);
+        let key = (at, st.next_id());
+        st.due.insert(
+          key,
+          Due::Net(NetEvent::TcpDeliver {
+            src_id: 0,
+            dst_id: id,
+            segment: TcpSegment::Reset,
+            wire_len: 0,
+          }),
+        );
+      }
     }
 
     (Poll::Ready(Ok(take)), wakers, None)
@@ -1329,6 +1359,14 @@ pub(crate) fn schedule_segment_locked(
 }
 
 fn shutdown_locked(st: &mut State, id: u64, how: Shutdown, wakers: &mut Vec<Waker>) {
+  let is_silent = st
+    .net
+    .tcp_endpoints
+    .get(&id)
+    .is_some_and(|e| host_is_silent(st, e.host_id));
+  if is_silent {
+    return;
+  }
   let send_fin = if let Some(ep) = st.net.tcp_endpoints.get_mut(&id) {
     let mut fin_peer = None;
     if matches!(how, Shutdown::Read | Shutdown::Both) {
@@ -1372,6 +1410,9 @@ fn release_endpoint_ref_locked(
   wakers: &mut Vec<Waker>,
 ) {
   let should_remove = if let Some(ep) = st.net.tcp_endpoints.get_mut(&id) {
+    if host_is_silent(st, ep.host_id) {
+      return;
+    }
     if close_read {
       ep.read_open = false;
     }
@@ -1399,6 +1440,16 @@ pub(crate) fn close_endpoint_locked(
   force_reset: bool,
   wakers: &mut Vec<Waker>,
 ) {
+  close_endpoint_mode_locked(st, id, force_reset, false, wakers);
+}
+
+pub(crate) fn close_endpoint_mode_locked(
+  st: &mut State,
+  id: u64,
+  force_reset: bool,
+  silent: bool,
+  wakers: &mut Vec<Waker>,
+) {
   let Some(mut ep) = st.net.tcp_endpoints.remove(&id) else {
     return;
   };
@@ -1414,6 +1465,9 @@ pub(crate) fn close_endpoint_locked(
       && peer.peer_id == Some(id)
     {
       peer.peer_id = None;
+    }
+    if silent {
+      return;
     }
     let seg = if force_reset {
       st.count("tcp drop sent reset");
@@ -1503,6 +1557,7 @@ pub(crate) fn flush_down_segments_locked(st: &mut State, from: Option<IpAddr>, t
 pub(crate) fn handle_tcp_connect(
   st: &mut State,
   attempt_id: u64,
+  client_host_id: u64,
   client_addr: SocketAddr,
   target: SocketAddr,
   retries_left: u8,
@@ -1515,7 +1570,12 @@ pub(crate) fn handle_tcp_connect(
 
   let plan_fwd = st.net.plan_for(client_addr.ip(), target.ip());
   let plan_rev = st.net.plan_for(target.ip(), client_addr.ip());
-  if plan_fwd.down || plan_rev.down {
+  let target_dark = st
+    .ip_to_host
+    .get(&target.ip())
+    .and_then(|hid| st.hosts.get(hid))
+    .is_some_and(|h| h.dead_silently);
+  if plan_fwd.down || plan_rev.down || target_dark {
     st.net.release_tcp_addr(client_addr);
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::TimedOut));
@@ -1538,11 +1598,13 @@ pub(crate) fn handle_tcp_connect(
     return;
   };
 
-  let queue_full = st
+  let (queue_full, server_host_id) = st
     .net
     .tcp_listeners
     .get(&listener_id)
-    .is_some_and(|ln| ln.queue.len() >= ln.backlog);
+    .map_or((false, SCENARIO_HOST), |ln| {
+      (ln.queue.len() >= ln.backlog, ln.host_id)
+    });
   if queue_full {
     if retries_left > 0 {
       let backoff_secs = match retries_left {
@@ -1557,6 +1619,7 @@ pub(crate) fn handle_tcp_connect(
         key,
         Due::Net(NetEvent::TcpConnect {
           attempt_id,
+          client_host_id,
           client_addr,
           target,
           retries_left: retries_left - 1,
@@ -1585,6 +1648,7 @@ pub(crate) fn handle_tcp_connect(
     client_id,
     Endpoint {
       id: client_id,
+      host_id: client_host_id,
       peer_id: Some(server_id),
       local_addr: client_addr,
       peer_addr: target,
@@ -1614,6 +1678,7 @@ pub(crate) fn handle_tcp_connect(
     server_id,
     Endpoint {
       id: server_id,
+      host_id: server_host_id,
       peer_id: Some(client_id),
       local_addr: target,
       peer_addr: client_addr,

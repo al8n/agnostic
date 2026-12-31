@@ -1,0 +1,337 @@
+use core::time::Duration;
+use std::{
+  io,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr},
+  panic::catch_unwind,
+  sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
+};
+
+use agnostic_lite::{JoinHandle, RuntimeLite};
+use agnostic_net::{Net, TcpListener, TcpStream, UdpSocket};
+use agnostic_sim::{
+  Options, Plan, Sim, SimNet, SimRuntime, SimTcpListener, SimTcpStream, SimUdpSocket, same, seeds,
+};
+use futures_util::{AsyncReadExt, AsyncWriteExt};
+
+#[test]
+fn design_section_1_scenario_hosts_kill_restart_dns_heal_and_living() {
+  async fn serve<N: Net>(addr: &str) {
+    let ln = N::TcpListener::bind(addr).await.unwrap();
+    loop {
+      let Ok((mut s, _)) = ln.accept().await else {
+        break;
+      };
+      N::Runtime::spawn(async move {
+        let mut buf = [0u8; 64];
+        if let Ok(n) = s.read(&mut buf).await {
+          let _ = s.write_all(&buf[..n]).await;
+          let _ = s.shutdown(Shutdown::Write);
+        }
+      })
+      .detach();
+    }
+  }
+
+  async fn ask<N: Net>(addr: &str) {
+    loop {
+      if let Ok(mut s) = N::TcpStream::connect(addr).await
+        && s.write_all(b"ping").await.is_ok()
+      {
+        let mut out = [0u8; 4];
+        if s.read_exact(&mut out).await.is_ok() && &out == b"ping" {
+          return;
+        }
+      }
+      N::Runtime::sleep(Duration::from_millis(50)).await;
+    }
+  }
+
+  seeds(32, |seed| {
+    let (_, report) = Sim::new(Options::new(seed)).run(|world| async move {
+      let server = world.host("server", || async { serve::<SimNet>("0.0.0.0:443").await });
+      let client = world.host("client", || async {
+        ask::<SimNet>("example.com:443").await
+      });
+      assert_eq!(server.address(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+      assert_eq!(
+        server.address_v6(),
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1))
+      );
+      assert_eq!(client.address(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+
+      world.name("example.com", [server.address()]);
+
+      let mut dice = world.dice();
+      world.set_plan(Plan::draw(&mut dice));
+      SimRuntime::sleep(dice.between(Duration::from_millis(10)..Duration::from_secs(2))).await;
+      server.kill();
+      SimRuntime::sleep(dice.between(Duration::from_millis(10)..Duration::from_secs(2))).await;
+      server.start();
+
+      world.heal();
+      client.ended().await;
+      server.kill();
+      server.ended().await;
+      assert_eq!(world.living(), Vec::new());
+    });
+    assert!(report.steps() > 0);
+  });
+}
+
+#[test]
+fn cut_power_is_silent_and_restart_resets_old_stream() {
+  Sim::new(Options::new(501)).run(|world| async move {
+    let connected = Arc::new(AtomicBool::new(false));
+    let connected_s = connected.clone();
+    let server = world.host("server", move || {
+      let connected_s = connected_s.clone();
+      async move {
+        let ln = SimTcpListener::bind("0.0.0.0:8080").await.unwrap();
+        if let Ok((mut s, _)) = ln.accept().await {
+          connected_s.store(true, Ordering::SeqCst);
+          let mut buf = [0u8; 16];
+          let _ = s.read(&mut buf).await;
+          SimRuntime::sleep(Duration::from_secs(3600)).await;
+        }
+      }
+    });
+    let srv_addr = SocketAddr::new(server.address(), 8080);
+
+    let saw_silence = Arc::new(AtomicBool::new(false));
+    let saw_reset_after_restart = Arc::new(AtomicBool::new(false));
+    let s1 = saw_silence.clone();
+    let s2 = saw_reset_after_restart.clone();
+    let client = world.host("client", move || {
+      let s1 = s1.clone();
+      let s2 = s2.clone();
+      async move {
+        SimRuntime::sleep(Duration::from_millis(5)).await;
+        let mut stream = SimTcpStream::connect(srv_addr).await.unwrap();
+        // Wait while server gets cut_power(); reading must NOT get EOF or RST while machine is dark.
+        SimRuntime::sleep(Duration::from_millis(40)).await;
+        let mut b = [0u8; 4];
+        let silent = SimRuntime::timeout(Duration::from_millis(20), stream.read(&mut b))
+          .await
+          .is_err();
+        s1.store(silent, Ordering::SeqCst);
+
+        // Wait until server restarts; writing to the old stream must then elicit ConnectionReset.
+        SimRuntime::sleep(Duration::from_millis(80)).await;
+        let _ = stream.write(b"stale").await;
+        SimRuntime::sleep(Duration::from_millis(10)).await;
+        let err = stream.write(b"more").await.unwrap_err();
+        s2.store(
+          err.kind() == io::ErrorKind::ConnectionReset,
+          Ordering::SeqCst,
+        );
+      }
+    });
+
+    SimRuntime::sleep(Duration::from_millis(20)).await;
+    assert!(connected.load(Ordering::SeqCst));
+    server.cut_power();
+    SimRuntime::sleep(Duration::from_millis(60)).await;
+    server.start();
+    client.ended().await;
+    server.kill();
+    server.ended().await;
+
+    assert!(
+      saw_silence.load(Ordering::SeqCst),
+      "cut_power must vanish silently"
+    );
+    assert!(
+      saw_reset_after_restart.load(Ordering::SeqCst),
+      "after cut_power + start, writes to old stream must trigger reset"
+    );
+    assert!(world.living().is_empty());
+  });
+}
+
+#[test]
+fn host_hold_and_go_on_pauses_tasks_while_clock_moves() {
+  Sim::new(Options::new(502)).run(|world| async move {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_h = ticks.clone();
+    let worker = world.host("worker", move || {
+      let ticks_h = ticks_h.clone();
+      async move {
+        for _ in 0..100 {
+          SimRuntime::sleep(Duration::from_millis(10)).await;
+          ticks_h.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+    });
+
+    SimRuntime::sleep(Duration::from_millis(35)).await;
+    worker.hold();
+    let paused_count = ticks.load(Ordering::SeqCst);
+    assert!(paused_count >= 2);
+
+    SimRuntime::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+      ticks.load(Ordering::SeqCst),
+      paused_count,
+      "held host must not advance any task"
+    );
+
+    worker.go_on();
+    SimRuntime::sleep(Duration::from_millis(50)).await;
+    assert!(
+      ticks.load(Ordering::SeqCst) > paused_count,
+      "resumed host must continue running"
+    );
+
+    worker.kill();
+    worker.ended().await;
+    assert!(world.living().is_empty());
+  });
+}
+
+#[test]
+fn host_rebind_changes_ip_and_old_address_stops_receiving() {
+  Sim::new(Options::new(503)).run(|world| async move {
+    let got_addrs = Arc::new(std::sync::Mutex::new(Vec::<IpAddr>::new()));
+    let got_s = got_addrs.clone();
+    let server = world.host("srv", move || {
+      let got_s = got_s.clone();
+      async move {
+        let sock = SimUdpSocket::bind("0.0.0.0:9000").await.unwrap();
+        let mut buf = [0u8; 16];
+        for _ in 0..2 {
+          let (_, from) = sock.recv_from(&mut buf).await.unwrap();
+          got_s.lock().unwrap().push(from.ip());
+        }
+      }
+    });
+    let srv_addr = SocketAddr::new(server.address(), 9000);
+
+    let client = world.host("cli", move || async move {
+      let sock = SimUdpSocket::bind("0.0.0.0:0").await.unwrap();
+      SimRuntime::sleep(Duration::from_millis(5)).await;
+      sock.send_to(b"one", srv_addr).await.unwrap();
+      SimRuntime::sleep(Duration::from_millis(50)).await;
+      sock.send_to(b"two", srv_addr).await.unwrap();
+    });
+
+    let old_ip = client.address();
+    SimRuntime::sleep(Duration::from_millis(25)).await;
+    client.rebind();
+    let new_ip = client.address();
+    assert_ne!(old_ip, new_ip);
+
+    client.ended().await;
+    server.ended().await;
+    let seen = got_addrs.lock().unwrap().clone();
+    assert_eq!(seen, vec![old_ip, new_ip]);
+    assert!(world.living().is_empty());
+  });
+}
+
+#[test]
+fn killed_host_drop_cannot_send_farewell() {
+  Sim::new(Options::new(504)).run(|world| async move {
+    let received_farewell = Arc::new(AtomicBool::new(false));
+    let rf_s = received_farewell.clone();
+    let server = world.host("sink", move || {
+      let rf_s = rf_s.clone();
+      async move {
+        let sock = SimUdpSocket::bind("0.0.0.0:9001").await.unwrap();
+        let mut buf = [0u8; 16];
+        if sock.recv_from(&mut buf).await.is_ok() {
+          rf_s.store(true, Ordering::SeqCst);
+        }
+      }
+    });
+    let dst = SocketAddr::new(server.address(), 9001);
+
+    struct FarewellOnDrop {
+      sock: SimUdpSocket,
+      dst: SocketAddr,
+    }
+    impl Drop for FarewellOnDrop {
+      fn drop(&mut self) {
+        let _ = self.sock.try_send_message(&agnostic_sim::Message {
+          to: self.dst,
+          from: None,
+          ecn: None,
+          segment: None,
+          octets: b"bye",
+        });
+      }
+    }
+
+    let sender = world.host("sender", move || async move {
+      let sock = SimUdpSocket::bind("0.0.0.0:0").await.unwrap();
+      let _guard = FarewellOnDrop { sock, dst };
+      SimRuntime::sleep(Duration::from_secs(60)).await;
+    });
+
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+    sender.kill();
+    SimRuntime::sleep(Duration::from_millis(20)).await;
+    assert!(
+      !received_farewell.load(Ordering::SeqCst),
+      "a killed host's Drop must not send packets"
+    );
+    server.kill();
+    server.ended().await;
+  });
+}
+
+#[test]
+fn world_always_catches_invariant_violation_and_reports_rule() {
+  let flag = Arc::new(AtomicBool::new(true));
+  let flag_c = flag.clone();
+  let res = catch_unwind(|| {
+    Sim::new(Options::new(505)).run(|world| async move {
+      let f = flag_c.clone();
+      world.always("no origin exceeds connection cap", move || {
+        f.load(Ordering::SeqCst)
+      });
+      let h = world.host("bad", move || {
+        let flag = flag.clone();
+        async move {
+          SimRuntime::yield_now().await;
+          flag.store(false, Ordering::SeqCst);
+        }
+      });
+      h.ended().await;
+    });
+  });
+  let payload = res.unwrap_err();
+  let msg = payload
+    .downcast_ref::<String>()
+    .cloned()
+    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+    .unwrap_or_default();
+  assert!(
+    msg.contains("no origin exceeds connection cap"),
+    "got: {msg}"
+  );
+  assert!(
+    msg.contains("host: bad"),
+    "failure note must name host; got: {msg}"
+  );
+}
+
+#[test]
+fn world_set_plan_between_hosts_is_directional_and_deterministic() {
+  same(Options::new(506), |world| async move {
+    let a = world.host("a", || async {
+      let ln = SimTcpListener::bind("0.0.0.0:7000").await.unwrap();
+      let _ = ln.accept().await;
+    });
+    let b = world.host("b", || async {
+      SimRuntime::sleep(Duration::from_millis(50)).await;
+    });
+    world.set_plan_between(&a, &b, Plan::new().with_down(true));
+    b.ended().await;
+    a.kill();
+    a.ended().await;
+    assert!(world.living().is_empty());
+  });
+}

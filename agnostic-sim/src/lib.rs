@@ -5,6 +5,7 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 
 mod clock;
+mod host;
 mod net;
 mod options;
 mod rng;
@@ -16,6 +17,7 @@ mod udp;
 mod world;
 
 pub use clock::{SimDelay, SimInstant, SimInterval, SimSleep, SimTimeout};
+pub use host::{Host, Living};
 pub use net::{Ecn, Plan};
 pub use options::Options;
 pub use rng::Dice;

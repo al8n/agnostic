@@ -107,18 +107,27 @@ impl LocalRuntimeLite for SimRuntime {
 
   fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let run = current();
-    let _ = run.shared.with(|st| {
-      st.digest.feed(b'L', u64::from(port));
-      st.digest.bytes(host.as_bytes());
-      st.trace("lookup");
-    });
     if let Ok(ip) = host.parse::<IpAddr>() {
       return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    Err(io::Error::new(
-      io::ErrorKind::NotFound,
-      format!("failed to lookup address information: unknown host {host}"),
-    ))
+    let resolved = run.shared.with(|st| {
+      st.digest.feed(b'L', u64::from(port));
+      st.digest.bytes(host.as_bytes());
+      st.trace("lookup");
+      st.dns.get(host).cloned()
+    });
+    match resolved {
+      Some(ips) if !ips.is_empty() => Ok(
+        ips
+          .into_iter()
+          .map(|ip| SocketAddr::new(ip, port))
+          .collect(),
+      ),
+      _ => Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("failed to lookup address information: unknown host {host}"),
+      )),
+    }
   }
 
   fn interval_local(interval: Duration) -> Self::LocalInterval {

@@ -4,6 +4,7 @@ use std::{
   collections::{BTreeMap, BTreeSet, VecDeque},
   fmt,
   future::Future,
+  net::IpAddr,
   pin::Pin,
   rc::Rc,
   sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
@@ -13,6 +14,10 @@ use std::{
 };
 
 use crate::{
+  host::{
+    Host, HostAction, HostState, Living, ProgramFactory, alloc_host_ips, build_host_future,
+    host_name,
+  },
   net::{NetEvent, NetState, Plan},
   options::Options,
   rng::{Dice, Digest, Xoshiro, between, nanos},
@@ -24,6 +29,8 @@ use crate::{
 pub(crate) const BOOT: Duration = Duration::from_secs(86_400);
 /// The number of the scenario's own task.
 pub(crate) const MAIN: u64 = 0;
+/// Host ID of the top-level scenario itself.
+pub(crate) const SCENARIO_HOST: u64 = 0;
 pub(crate) const OUTSIDE: &str = "agnostic-sim: this call needs a run of the simulator on this \
                                   thread (`Sim::run`), and there is none";
 const TRAIL: usize = 40;
@@ -125,6 +132,12 @@ pub(crate) struct State {
   pub(crate) faults: BTreeMap<&'static str, u64>,
   pub(crate) record: Option<Vec<(u64, Duration, &'static str, u64)>>,
   pub(crate) net: NetState,
+  pub(crate) hosts: BTreeMap<u64, HostState>,
+  pub(crate) ip_to_host: BTreeMap<IpAddr, u64>,
+  pub(crate) next_host_ip: u32,
+  pub(crate) host_actions: Vec<(u64, HostAction)>,
+  pub(crate) task_hosts: BTreeMap<u64, u64>,
+  pub(crate) dns: BTreeMap<String, Vec<IpAddr>>,
   pub(crate) over: bool,
 }
 
@@ -174,10 +187,17 @@ impl State {
       faults: BTreeMap::new(),
       record: record.then(Vec::new),
       net: NetState::new(seed),
+      hosts: BTreeMap::new(),
+      ip_to_host: BTreeMap::new(),
+      next_host_ip: 1,
+      host_actions: Vec::new(),
+      task_hosts: BTreeMap::new(),
+      dns: BTreeMap::new(),
       over: false,
     };
     let weight = state.draw_weight();
     state.weights.insert(MAIN, weight);
+    state.task_hosts.insert(MAIN, SCENARIO_HOST);
     state
   }
 
@@ -212,10 +232,11 @@ impl State {
     }
   }
 
-  pub(crate) fn new_task(&mut self) -> u64 {
+  pub(crate) fn new_task_on(&mut self, host_id: u64) -> u64 {
     let id = self.next_id();
     let weight = self.draw_weight();
     self.weights.insert(id, weight);
+    self.task_hosts.insert(id, host_id);
     self.digest.feed(b's', id);
     self.note(Note::Spawn(id));
     id
@@ -312,9 +333,9 @@ impl Shared {
     }))
   }
 
-  /// The seed picks one of the tasks that have been woken.
+  /// The seed picks one of the tasks that have been woken (skipping tasks of held hosts).
   pub(crate) fn pick(&self) -> Option<u64> {
-    let ids: Vec<u64> = {
+    let woken_ids: Vec<u64> = {
       let woken = lock(&self.woken);
       if woken.ids.is_empty() {
         return None;
@@ -322,6 +343,16 @@ impl Shared {
       woken.ids.iter().copied().collect()
     };
     let id = self.with(|st| {
+      let ids: Vec<u64> = woken_ids
+        .into_iter()
+        .filter(|id| {
+          let hid = st.task_hosts.get(id).copied().unwrap_or(SCENARIO_HOST);
+          hid == SCENARIO_HOST || st.hosts.get(&hid).is_some_and(|h| h.alive && !h.held)
+        })
+        .collect();
+      if ids.is_empty() {
+        return None;
+      }
       let id = if st.weighted {
         let weight = |st: &State, id: u64| u64::from(st.weights.get(&id).copied().unwrap_or(1));
         let total: u64 = ids.iter().map(|&id| weight(st, id)).sum();
@@ -340,8 +371,8 @@ impl Shared {
         ids[st.order.below(ids.len() as u64) as usize]
       };
       st.digest.feed(b'p', id);
-      id
-    });
+      Some(id)
+    })?;
     lock(&self.woken).ids.remove(&id);
     Some(id)
   }
@@ -392,18 +423,25 @@ pub(crate) type Publish = Box<dyn FnOnce()>;
 pub(crate) type Body = Box<dyn FnOnce() -> (Publish, Option<String>)>;
 
 pub(crate) struct Task {
+  pub(crate) host_id: u64,
+  pub(crate) is_host_root: bool,
   pub(crate) future: Option<LocalFuture>,
   pub(crate) fail: Option<Box<dyn FnOnce(SimJoinError)>>,
   pub(crate) waker: Waker,
   pub(crate) kind: &'static str,
 }
 
+pub(crate) type Invariant = (String, Box<dyn Fn() -> bool>);
+
 /// What lives in the thread of a run and nowhere else: the futures, which need not be `Send`.
 pub(crate) struct Run {
   pub(crate) shared: Arc<Shared>,
   pub(crate) tasks: RefCell<BTreeMap<u64, Task>>,
-  pub(crate) closures: RefCell<BTreeMap<u64, Body>>,
-  pub(crate) finishing: RefCell<BTreeMap<u64, Publish>>,
+  pub(crate) closures: RefCell<BTreeMap<u64, (u64, Body)>>,
+  pub(crate) finishing: RefCell<BTreeMap<u64, (u64, Publish)>>,
+  pub(crate) host_programs: RefCell<BTreeMap<u64, ProgramFactory>>,
+  pub(crate) invariants: RefCell<Vec<Invariant>>,
+  pub(crate) current_host: Cell<u64>,
   pub(crate) in_closure: Cell<bool>,
   pub(crate) caught_panics: bool,
   pub(crate) local_tasks: bool,
@@ -416,6 +454,9 @@ impl Run {
       tasks: RefCell::new(BTreeMap::new()),
       closures: RefCell::new(BTreeMap::new()),
       finishing: RefCell::new(BTreeMap::new()),
+      host_programs: RefCell::new(BTreeMap::new()),
+      invariants: RefCell::new(Vec::new()),
+      current_host: Cell::new(SCENARIO_HOST),
       in_closure: Cell::new(false),
       caught_panics: options.caught_panics,
       local_tasks: options.local_tasks,
@@ -502,14 +543,157 @@ impl World {
     });
   }
 
-  /// Restores healthy links everywhere and allows `fill_random` again.
+  /// Restores healthy links everywhere, resumes all held hosts, and allows `fill_random` again.
   pub fn heal(&self) {
     self.shared.with(|st| {
       st.no_chance = false;
       st.net.default_plan = Plan::new();
       st.net.links.clear();
+      for h in st.hosts.values_mut() {
+        h.held = false;
+      }
       flush_down_segments_locked(st, None, None);
     });
+  }
+
+  /// Creates and starts a simulated machine running `program`. The closure may be called again
+  /// after [`Host::kill`] or [`Host::cut_power`] via [`Host::start`].
+  pub fn host<F, P>(&self, name: &str, program: P) -> Host
+  where
+    P: Fn() -> F + 'static,
+    F: Future<Output = ()> + 'static,
+  {
+    let run = current();
+    let id = self.shared.with(|st| {
+      let id = st.next_id();
+      let (v4, v6) = alloc_host_ips(st);
+      st.hosts.insert(
+        id,
+        HostState {
+          id,
+          name: name.to_owned(),
+          v4,
+          v6,
+          alive: false,
+          dead_silently: false,
+          held: false,
+          generation: 0,
+          root_task: None,
+          ended_wakers: Vec::new(),
+        },
+      );
+      st.ip_to_host.insert(IpAddr::V4(v4), id);
+      st.ip_to_host.insert(IpAddr::V6(v6), id);
+      st.host_actions.push((id, HostAction::Start));
+      st.digest.feed(b'M', id);
+      st.digest.bytes(name.as_bytes());
+      id
+    });
+    run
+      .host_programs
+      .borrow_mut()
+      .insert(id, build_host_future(program));
+    Host {
+      id,
+      shared: self.shared.clone(),
+    }
+  }
+
+  /// Sets the directional link [`Plan`] from host `from` to host `to` (both IPv4 and IPv6).
+  pub fn set_plan_between(&self, from: &Host, to: &Host, plan: Plan) {
+    self.shared.with(|st| {
+      let Some((fv4, fv6)) = st
+        .hosts
+        .get(&from.id)
+        .map(|h| (IpAddr::V4(h.v4), IpAddr::V6(h.v6)))
+      else {
+        return;
+      };
+      let Some((tv4, tv6)) = st
+        .hosts
+        .get(&to.id)
+        .map(|h| (IpAddr::V4(h.v4), IpAddr::V6(h.v6)))
+      else {
+        return;
+      };
+      st.net.links.insert((fv4, tv4), plan.clone());
+      st.net.links.insert((fv6, tv6), plan);
+      flush_down_segments_locked(st, Some(fv4), Some(tv4));
+      flush_down_segments_locked(st, Some(fv6), Some(tv6));
+    });
+  }
+
+  /// Registers DNS addresses for `host_name` in the simulator's resolver. Passing an empty
+  /// iterator removes the entry.
+  pub fn name(&self, host_name: &str, addrs: impl IntoIterator<Item = IpAddr>) {
+    let list: Vec<IpAddr> = addrs.into_iter().collect();
+    self.shared.with(|st| {
+      st.digest.feed(b'n', list.len() as u64);
+      st.digest.bytes(host_name.as_bytes());
+      if list.is_empty() {
+        st.dns.remove(host_name);
+      } else {
+        st.dns.insert(host_name.to_owned(), list);
+      }
+    });
+  }
+
+  /// Registers an invariant checked after every simulation step. If `check` returns `false`,
+  /// the run fails immediately naming `rule`.
+  pub fn always(&self, rule: &str, check: impl Fn() -> bool + 'static) {
+    let run = current();
+    run
+      .invariants
+      .borrow_mut()
+      .push((rule.to_owned(), Box::new(check)));
+  }
+
+  /// Returns all tasks and sockets still alive across non-scenario hosts, sorted deterministically.
+  /// At the end of a clean scenario this list is empty.
+  pub fn living(&self) -> Vec<Living> {
+    let run = current();
+    let mut out = Vec::new();
+    let tasks = run.tasks.borrow();
+    self.shared.with(|st| {
+      for (&tid, task) in tasks.iter() {
+        if task.host_id != SCENARIO_HOST {
+          out.push(Living {
+            host: host_name(st, task.host_id),
+            kind: "task",
+            detail: format!("task {tid} ({})", task.kind),
+          });
+        }
+      }
+      for ln in st.net.tcp_listeners.values() {
+        if ln.host_id != SCENARIO_HOST {
+          out.push(Living {
+            host: host_name(st, ln.host_id),
+            kind: "tcp_listener",
+            detail: ln.addr.to_string(),
+          });
+        }
+      }
+      for ep in st.net.tcp_endpoints.values() {
+        if ep.host_id != SCENARIO_HOST {
+          out.push(Living {
+            host: host_name(st, ep.host_id),
+            kind: "tcp_stream",
+            detail: format!("{}->{}", ep.local_addr, ep.peer_addr),
+          });
+        }
+      }
+      for sock in st.net.udp_sockets.values() {
+        if sock.host_id != SCENARIO_HOST {
+          out.push(Living {
+            host: host_name(st, sock.host_id),
+            kind: "udp_socket",
+            detail: sock.addr.to_string(),
+          });
+        }
+      }
+    });
+    out.sort();
+    out
   }
 
   /// The steps so far.

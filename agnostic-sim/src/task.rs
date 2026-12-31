@@ -20,6 +20,7 @@ use agnostic_lite::{
 
 use crate::{
   clock::{SimInstant, SimSleep},
+  host::{current_host_id, host_is_silent},
   world::{Shared, Task, current, lock, panic_message},
 };
 
@@ -490,12 +491,23 @@ impl AsyncSpawner for SimSpawner {
     F: Future + Send + 'static,
   {
     let run = current();
-    let id = run.shared.with(|st| {
-      let id = st.new_task();
+    let host_id = current_host_id();
+    let (id, silent) = run.shared.with(|st| {
+      let silent = host_is_silent(st, host_id);
+      let id = st.new_task_on(host_id);
       st.trace("spawn");
-      id
+      (id, silent)
     });
     let slot = Arc::new(Mutex::new(Slot::new()));
+    if silent {
+      finish_sync(&slot, Err(SimJoinError::canceled()));
+      return SimJoinHandle {
+        id,
+        shared: run.shared.clone(),
+        slot,
+        detached: true,
+      };
+    }
     let slot_ok = slot.clone();
     let slot_err = slot.clone();
     let waker = run.shared.waker(id);
@@ -506,6 +518,8 @@ impl AsyncSpawner for SimSpawner {
     run.tasks.borrow_mut().insert(
       id,
       Task {
+        host_id,
+        is_host_root: false,
         future: Some(wrapped),
         fail: Some(Box::new(move |err| finish_sync(&slot_err, Err(err)))),
         waker,
@@ -546,12 +560,23 @@ impl AsyncLocalSpawner for SimSpawner {
       run.local_tasks,
       "agnostic-sim: spawn_local is disabled (Options::with_local_tasks(false))"
     );
-    let id = run.shared.with(|st| {
-      let id = st.new_task();
+    let host_id = current_host_id();
+    let (id, silent) = run.shared.with(|st| {
+      let silent = host_is_silent(st, host_id);
+      let id = st.new_task_on(host_id);
       st.trace("spawn_local");
-      id
+      (id, silent)
     });
     let slot = Rc::new(RefCell::new(Slot::new()));
+    if silent {
+      slot.borrow_mut().result = Some(Err(SimJoinError::canceled()));
+      return SimLocalJoinHandle {
+        id,
+        shared: run.shared.clone(),
+        slot,
+        detached: true,
+      };
+    }
     let slot_ok = slot.clone();
     let slot_err = slot.clone();
     let waker = run.shared.waker(id);
@@ -569,6 +594,8 @@ impl AsyncLocalSpawner for SimSpawner {
     run.tasks.borrow_mut().insert(
       id,
       Task {
+        host_id,
+        is_host_root: false,
         future: Some(wrapped),
         fail: Some(Box::new(move |err| {
           let (old, w) = {
@@ -614,13 +641,26 @@ impl AsyncBlockingSpawner for SimSpawner {
     R: Send + 'static,
   {
     let run = current();
-    let id = run.shared.with(|st| {
+    let host_id = current_host_id();
+    let (id, silent) = run.shared.with(|st| {
+      let silent = host_is_silent(st, host_id);
       let id = st.next_id();
-      st.queue_closure(id);
-      st.trace("spawn_blocking");
-      id
+      if !silent {
+        st.queue_closure(id);
+        st.trace("spawn_blocking");
+      }
+      (id, silent)
     });
     let slot = Arc::new(Mutex::new(Slot::new()));
+    if silent {
+      finish_sync(&slot, Err(SimJoinError::canceled()));
+      return SimBlockingHandle {
+        id,
+        shared: run.shared.clone(),
+        slot,
+        detached: true,
+      };
+    }
     let slot_pub = slot.clone();
     let body = Box::new(move || match catch_unwind(AssertUnwindSafe(f)) {
       Ok(val) => {
@@ -635,7 +675,7 @@ impl AsyncBlockingSpawner for SimSpawner {
         (publish, Some(msg))
       }
     });
-    run.closures.borrow_mut().insert(id, body);
+    run.closures.borrow_mut().insert(id, (host_id, body));
     SimBlockingHandle {
       id,
       shared: run.shared.clone(),
@@ -705,6 +745,7 @@ where
   F::Output: Send + 'static,
 {
   let run = current();
+  let host_id = current_host_id();
   let shared = Arc::new(Mutex::new(AfterShared {
     started,
     deadline,
@@ -717,7 +758,7 @@ where
     task_waker: None,
   }));
   let id = run.shared.with(|st| {
-    let id = st.new_task();
+    let id = st.new_task_on(host_id);
     st.trace("spawn_after");
     id
   });
@@ -732,6 +773,8 @@ where
   run.tasks.borrow_mut().insert(
     id,
     Task {
+      host_id,
+      is_host_root: false,
       future: Some(task_fut),
       fail: Some(Box::new(move |err| {
         let w = {

@@ -1,0 +1,295 @@
+use core::{
+  future::{Future, poll_fn},
+  task::{Poll, Waker},
+};
+use std::{
+  fmt,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  sync::Arc,
+};
+
+use crate::world::{LocalFuture, SCENARIO_HOST, Shared, State, current};
+
+pub(crate) type ProgramFactory = Box<dyn Fn() -> LocalFuture>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostAction {
+  /// Graceful process kill: close sockets cleanly (or reset if unread), drop tasks.
+  Kill,
+  /// Sudden power loss: machine goes dark silently; old streams see resets only after restart.
+  CutPower,
+  /// Start (or restart) the host's program at its address.
+  Start,
+}
+
+#[derive(Debug)]
+pub(crate) struct HostState {
+  #[allow(dead_code)]
+  pub(crate) id: u64,
+  pub(crate) name: String,
+  pub(crate) v4: Ipv4Addr,
+  pub(crate) v6: Ipv6Addr,
+  pub(crate) alive: bool,
+  pub(crate) dead_silently: bool,
+  pub(crate) held: bool,
+  pub(crate) generation: u64,
+  pub(crate) root_task: Option<u64>,
+  pub(crate) ended_wakers: Vec<Waker>,
+}
+
+/// One live resource still owned by a non-scenario host at the end of a scenario.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Living {
+  /// Name of the host that owns the resource.
+  pub host: String,
+  /// Resource kind (`"task"`, `"tcp_listener"`, `"tcp_stream"`, `"udp_socket"`).
+  pub kind: &'static str,
+  /// Identifier or local address detail.
+  pub detail: String,
+}
+
+/// Handle to a simulated machine created with [`World::host`](crate::World::host).
+#[derive(Clone)]
+pub struct Host {
+  pub(crate) id: u64,
+  pub(crate) shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Host {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Host")
+      .field("id", &self.id)
+      .finish_non_exhaustive()
+  }
+}
+
+impl Host {
+  /// The host's current IPv4 address (`10.0.0.1`, `10.0.0.2`, …; changes on [`Host::rebind`]).
+  pub fn address(&self) -> IpAddr {
+    self.shared.with(|st| {
+      st.hosts
+        .get(&self.id)
+        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |h| IpAddr::V4(h.v4))
+    })
+  }
+
+  /// The host's current IPv6 address (`fd00::1`, `fd00::2`, …; changes on [`Host::rebind`]).
+  pub fn address_v6(&self) -> IpAddr {
+    self.shared.with(|st| {
+      st.hosts
+        .get(&self.id)
+        .map_or(IpAddr::V6(Ipv6Addr::LOCALHOST), |h| IpAddr::V6(h.v6))
+    })
+  }
+
+  /// Kills the host's process: marks it silent immediately, drops its tasks, and closes its
+  /// sockets (what was already written still travels).
+  pub fn kill(&self) {
+    self.shared.with(|st| {
+      if let Some(h) = st.hosts.get_mut(&self.id) {
+        h.alive = false;
+        h.dead_silently = false;
+        h.held = false;
+      }
+      st.host_actions.push((self.id, HostAction::Kill));
+      st.digest.feed(b'K', self.id);
+      st.count("host killed");
+    });
+  }
+
+  /// Cuts power to the machine: it vanishes silently without sending FIN or RST. After a later
+  /// [`Host::start`], packets arriving for old streams receive a reset.
+  pub fn cut_power(&self) {
+    self.shared.with(|st| {
+      if let Some(h) = st.hosts.get_mut(&self.id) {
+        h.alive = false;
+        h.dead_silently = true;
+        h.held = false;
+      }
+      st.host_actions.push((self.id, HostAction::CutPower));
+      st.digest.feed(b'Z', self.id);
+      st.count("host power cut");
+    });
+  }
+
+  /// Starts the host's program anew at the same address (clearing previous state).
+  pub fn start(&self) {
+    self.shared.with(|st| {
+      if let Some(h) = st.hosts.get_mut(&self.id) {
+        h.dead_silently = false;
+        h.held = false;
+      }
+      st.host_actions.push((self.id, HostAction::Start));
+      st.digest.feed(b'A', self.id);
+      st.count("host started");
+    });
+  }
+
+  /// Pauses all tasks of this host while simulated time and the network continue.
+  pub fn hold(&self) {
+    self.shared.with(|st| {
+      if let Some(h) = st.hosts.get_mut(&self.id) {
+        h.held = true;
+      }
+      st.digest.feed(b'H', self.id);
+      st.count("host held");
+    });
+  }
+
+  /// Resumes a host previously paused with [`Host::hold`].
+  pub fn go_on(&self) {
+    self.shared.with(|st| {
+      if let Some(h) = st.hosts.get_mut(&self.id) {
+        h.held = false;
+      }
+      st.digest.feed(b'G', self.id);
+    });
+  }
+
+  /// Simulates NAT rebinding: assigns the host a fresh IPv4 and IPv6 address. Existing peer
+  /// traffic addressed to the old IP now leads nowhere.
+  pub fn rebind(&self) {
+    self.shared.with(|st| {
+      let (new_v4, new_v6) = alloc_host_ips(st);
+      if let Some(h) = st.hosts.get_mut(&self.id) {
+        let old_v4 = IpAddr::V4(h.v4);
+        let old_v6 = IpAddr::V6(h.v6);
+        h.v4 = new_v4;
+        h.v6 = new_v6;
+        st.ip_to_host.remove(&old_v4);
+        st.ip_to_host.remove(&old_v6);
+        st.ip_to_host.insert(IpAddr::V4(new_v4), self.id);
+        st.ip_to_host.insert(IpAddr::V6(new_v6), self.id);
+      }
+      // Update local_addr of the host's UDP sockets (outbound traffic uses new NAT mapping).
+      let udp_ids: Vec<u64> = st
+        .net
+        .udp_sockets
+        .iter()
+        .filter_map(|(&sid, s)| (s.host_id == self.id).then_some(sid))
+        .collect();
+      for sid in udp_ids {
+        if let Some(sock) = st.net.udp_sockets.get_mut(&sid) {
+          let old_addr = sock.addr;
+          let new_ip = if old_addr.is_ipv4() {
+            IpAddr::V4(new_v4)
+          } else {
+            IpAddr::V6(new_v6)
+          };
+          let new_addr = SocketAddr::new(new_ip, old_addr.port());
+          if let Some(list) = st.net.udp_bind_index.get_mut(&old_addr) {
+            list.retain(|&id| id != sid);
+            if list.is_empty() {
+              st.net.udp_bind_index.remove(&old_addr);
+            }
+          }
+          sock.addr = new_addr;
+          st.net.udp_bind_index.entry(new_addr).or_default().push(sid);
+        }
+      }
+      st.digest.feed(b'N', self.id);
+      st.count("host rebound");
+    });
+  }
+
+  /// Resolves once the host's current program run has returned (or been killed).
+  pub async fn ended(&self) {
+    poll_fn(|cx| {
+      self.shared.with(|st| {
+        let Some(h) = st.hosts.get_mut(&self.id) else {
+          return Poll::Ready(());
+        };
+        if !h.alive
+          && !st
+            .host_actions
+            .iter()
+            .any(|&(hid, act)| hid == self.id && act == HostAction::Start)
+        {
+          return Poll::Ready(());
+        }
+        h.ended_wakers.push(cx.waker().clone());
+        Poll::Pending
+      })
+    })
+    .await;
+  }
+}
+
+pub(crate) fn alloc_host_ips(st: &mut State) -> (Ipv4Addr, Ipv6Addr) {
+  let idx = st.next_host_ip;
+  st.next_host_ip = st.next_host_ip.wrapping_add(1);
+  let b3 = ((idx >> 16) & 0xff) as u8;
+  let b2 = ((idx >> 8) & 0xff) as u8;
+  let b1 = (idx & 0xff) as u8;
+  let v4 = Ipv4Addr::new(10, b3, b2, b1);
+  let v6 = Ipv6Addr::new(
+    0xfd00,
+    0,
+    0,
+    0,
+    0,
+    0,
+    (idx >> 16) as u16,
+    (idx & 0xffff) as u16,
+  );
+  (v4, v6)
+}
+
+pub(crate) fn current_host_id() -> u64 {
+  current().current_host.get()
+}
+
+pub(crate) fn host_is_silent(st: &State, host_id: u64) -> bool {
+  if host_id == SCENARIO_HOST {
+    return false;
+  }
+  st.hosts.get(&host_id).is_some_and(|h| !h.alive)
+}
+
+pub(crate) fn host_default_ip(st: &State, host_id: u64, ipv6: bool) -> IpAddr {
+  if let Some(h) = st.hosts.get(&host_id) {
+    if ipv6 {
+      IpAddr::V6(h.v6)
+    } else {
+      IpAddr::V4(h.v4)
+    }
+  } else if ipv6 {
+    IpAddr::V6(Ipv6Addr::LOCALHOST)
+  } else {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+  }
+}
+
+/// Maps `0.0.0.0` / `::` to the host's own IP when binding or routing on a named host.
+pub(crate) fn resolve_bind_addr(st: &State, host_id: u64, addr: SocketAddr) -> SocketAddr {
+  if host_id == SCENARIO_HOST {
+    return addr;
+  }
+  match addr.ip() {
+    IpAddr::V4(v4) if v4.is_unspecified() => {
+      SocketAddr::new(host_default_ip(st, host_id, false), addr.port())
+    }
+    IpAddr::V6(v6) if v6.is_unspecified() => {
+      SocketAddr::new(host_default_ip(st, host_id, true), addr.port())
+    }
+    _ => addr,
+  }
+}
+
+pub(crate) fn host_name(st: &State, host_id: u64) -> String {
+  if host_id == SCENARIO_HOST {
+    "scenario".to_owned()
+  } else {
+    st.hosts
+      .get(&host_id)
+      .map_or_else(|| format!("host-{host_id}"), |h| h.name.clone())
+  }
+}
+
+pub(crate) fn build_host_future<F, P>(program: P) -> ProgramFactory
+where
+  P: Fn() -> F + 'static,
+  F: Future<Output = ()> + 'static,
+{
+  Box::new(move || Box::pin(program()))
+}

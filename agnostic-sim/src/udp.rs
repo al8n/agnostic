@@ -13,6 +13,7 @@ use std::{
 use agnostic_net::{ToSocketAddrs, UdpSocket};
 
 use crate::{
+  host::{current_host_id, host_is_silent, resolve_bind_addr},
   net::{
     DEFAULT_UDP_QUEUE_BYTES, Ecn, InboundDatagram, NetEvent, NetState, UdpState, dummy_listener,
   },
@@ -151,8 +152,10 @@ impl SimUdpSocket {
       return Ok(Vec::new());
     }
     let run = current();
+    let host_id = current_host_id();
     let shared = run.shared.clone();
     let ids = shared.with(|st| {
+      let address = resolve_bind_addr(st, host_id, address);
       let actual_addr = if address.port() == 0 {
         let Some(port) = st.net.alloc_udp_port(address.ip()) else {
           return Err(io::Error::new(
@@ -179,6 +182,7 @@ impl SimUdpSocket {
           id,
           UdpState {
             id,
+            host_id,
             addr: actual_addr,
             connected: None,
             group_id: Some(group_id),
@@ -306,10 +310,12 @@ impl UdpSocket for SimUdpSocket {
   async fn bind<A: ToSocketAddrs<Self::Runtime>>(addr: A) -> io::Result<Self> {
     let addrs = addr.to_socket_addrs().await?;
     let run = current();
+    let host_id = current_host_id();
     let shared = run.shared.clone();
     let mut last_err = None;
-    for candidate in addrs {
+    for raw_candidate in addrs {
       let bound = shared.with(|st| {
+        let candidate = resolve_bind_addr(st, host_id, raw_candidate);
         let actual_addr = if candidate.port() == 0 {
           let Some(port) = st.net.alloc_udp_port(candidate.ip()) else {
             return Err(io::Error::new(
@@ -332,6 +338,7 @@ impl UdpSocket for SimUdpSocket {
           id,
           UdpState {
             id,
+            host_id,
             addr: actual_addr,
             connected: None,
             group_id: None,
@@ -723,6 +730,11 @@ fn send_datagram(
       .udp_sockets
       .get_mut(&src_id)
       .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "udp socket closed"))?;
+    let src_host = sock.host_id;
+    if host_is_silent(st, src_host) {
+      return Ok(buf.len());
+    }
+    let sock = st.net.udp_sockets.get_mut(&src_id).unwrap();
     if let Some(kind) = sock.pending_err.take() {
       return Err(io::Error::from(kind));
     }

@@ -224,6 +224,7 @@ pub(crate) struct PendingAccept {
 }
 
 pub(crate) struct ListenerState {
+  pub(crate) host_id: u64,
   pub(crate) addr: SocketAddr,
   pub(crate) ttl: u32,
   pub(crate) ref_count: usize,
@@ -237,6 +238,7 @@ pub(crate) struct ListenerState {
 pub(crate) struct Endpoint {
   #[allow(dead_code)]
   pub(crate) id: u64,
+  pub(crate) host_id: u64,
   pub(crate) peer_id: Option<u64>,
   pub(crate) local_addr: SocketAddr,
   pub(crate) peer_addr: SocketAddr,
@@ -290,6 +292,7 @@ pub(crate) struct InboundDatagram {
 pub(crate) struct UdpState {
   #[allow(dead_code)]
   pub(crate) id: u64,
+  pub(crate) host_id: u64,
   pub(crate) addr: SocketAddr,
   pub(crate) connected: Option<SocketAddr>,
   #[allow(dead_code)]
@@ -313,6 +316,7 @@ pub(crate) enum NetEvent {
   /// A TCP `connect()` attempt completes (or retries when backlog was full).
   TcpConnect {
     attempt_id: u64,
+    client_host_id: u64,
     client_addr: SocketAddr,
     target: SocketAddr,
     retries_left: u8,
@@ -384,7 +388,7 @@ impl NetState {
 
   /// Resolves the active [`Plan`] from `from` to `to`.
   /// Loopback / self-traffic uses a healthy [`Plan::new()`] unless the user explicitly installed
-  /// a link plan for `(from, to)` or a global default plan.
+  /// a link plan for `(from, to)`.
   pub(crate) fn plan_for(&self, from: IpAddr, to: IpAddr) -> Plan {
     if let Some(plan) = self.links.get(&(from, to)) {
       return plan.clone();
