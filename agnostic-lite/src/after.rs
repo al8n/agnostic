@@ -809,6 +809,7 @@ mod tests {
     let slot = Arc::new(Mutex::new(SlotInner {
       outcome: None,
       closed: false,
+      handle_dropped: false,
       waker: None,
     }));
     let handle = AfterCore::new(
