@@ -24,7 +24,7 @@ use crate::{
   },
   net::{
     ConnectOutcome, DEFAULT_BACKLOG, End, Is, Line, ListenerState, NetEvent, NetState,
-    PendingAccept, Piece, StreamState, What, dummy_listener,
+    PendingAccept, Piece, StreamState, Waiters, What, dummy_listener,
   },
   runtime::SimRuntime,
   world::{Due, Note, SCENARIO_HOST, Shared, State, current},
@@ -119,9 +119,7 @@ impl Drop for SimTcpListener {
         ln.ref_count = ln.ref_count.saturating_sub(1);
         if ln.ref_count == 0 {
           ln.closed = true;
-          if let Some(w) = ln.accept_waker.take() {
-            wakers.push(w);
-          }
+          ln.accept_waiters.wake_all(&mut wakers);
           true
         } else {
           false
@@ -162,7 +160,7 @@ impl Stream for SimIncoming<'_> {
   type Item = io::Result<SimTcpStream>;
 
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    match poll_accept_id(&self.listener.shared, self.listener.id, cx) {
+    match poll_accept_id(&self.listener.shared, self.listener.id, cx, None) {
       Poll::Ready(Ok((stream, _))) => Poll::Ready(Some(Ok(stream))),
       Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
       Poll::Pending => Poll::Pending,
@@ -178,7 +176,7 @@ impl Stream for OwnedSimIncoming {
   type Item = io::Result<SimTcpStream>;
 
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    match poll_accept_id(&self.listener.shared, self.listener.id, cx) {
+    match poll_accept_id(&self.listener.shared, self.listener.id, cx, None) {
       Poll::Ready(Ok((stream, _))) => Poll::Ready(Some(Ok(stream))),
       Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
       Poll::Pending => Poll::Pending,
@@ -190,9 +188,10 @@ fn poll_accept_id(
   shared: &Arc<Shared>,
   id: u64,
   cx: &mut Context<'_>,
+  waiter_token: Option<&mut Option<u64>>,
 ) -> Poll<io::Result<(SimTcpStream, SocketAddr)>> {
   let (res, old_waker) = shared.with(|st| {
-    let Some(ln) = st.net.tcp_listeners.get_mut(&id) else {
+    if !st.net.tcp_listeners.contains_key(&id) {
       return (
         Poll::Ready(Err(io::Error::new(
           io::ErrorKind::InvalidInput,
@@ -200,8 +199,19 @@ fn poll_accept_id(
         ))),
         None,
       );
-    };
-    if let Some(pending) = ln.queue.pop_front() {
+    }
+    let pending = st
+      .net
+      .tcp_listeners
+      .get_mut(&id)
+      .and_then(|ln| ln.queue.pop_front());
+    if let Some(pending) = pending {
+      let old = waiter_token.and_then(|slot| slot.take()).and_then(|tok| {
+        st.net
+          .tcp_listeners
+          .get_mut(&id)
+          .and_then(|ln| ln.accept_waiters.remove(tok))
+      });
       st.digest.feed(b'a', pending.stream_id);
       st.note(Note::NetAccept(pending.stream_id));
       st.trace("tcp_accept");
@@ -215,10 +225,15 @@ fn poll_accept_id(
           },
           pending.peer_addr,
         ))),
-        None,
+        old,
       );
     }
-    let old = ln.accept_waker.replace(cx.waker().clone());
+    let tok = waiter_token.map(|slot| *slot.get_or_insert_with(|| st.next_id()));
+    let ln = st.net.tcp_listeners.get_mut(&id).unwrap();
+    let old = match tok {
+      Some(t) => ln.accept_waiters.insert(t, cx.waker().clone()),
+      None => ln.accept_waiters.set_slot(cx.waker().clone()),
+    };
     (Poll::Pending, old)
   });
   drop(old_waker);
@@ -276,7 +291,7 @@ impl TcpListener for SimTcpListener {
             closed: false,
             backlog: DEFAULT_BACKLOG,
             queue: VecDeque::new(),
-            accept_waker: None,
+            accept_waiters: Waiters::default(),
           },
         );
         NetState::digest_addr(&mut st.digest, b'l', actual_addr);
@@ -297,7 +312,30 @@ impl TcpListener for SimTcpListener {
   }
 
   async fn accept(&self) -> io::Result<(Self::Stream, SocketAddr)> {
-    poll_fn(|cx| poll_accept_id(&self.shared, self.id, cx)).await
+    struct AcceptGuard {
+      shared: Arc<Shared>,
+      id: u64,
+      token: Option<u64>,
+    }
+    impl Drop for AcceptGuard {
+      fn drop(&mut self) {
+        if let Some(tok) = self.token.take() {
+          let old = self.shared.with(|st| {
+            st.net
+              .tcp_listeners
+              .get_mut(&self.id)
+              .and_then(|ln| ln.accept_waiters.remove(tok))
+          });
+          drop(old);
+        }
+      }
+    }
+    let mut guard = AcceptGuard {
+      shared: self.shared.clone(),
+      id: self.id,
+      token: None,
+    };
+    poll_fn(|cx| poll_accept_id(&guard.shared, guard.id, cx, Some(&mut guard.token))).await
   }
 
   fn incoming(&self) -> Self::Incoming<'_> {
@@ -493,7 +531,7 @@ impl futures_util::AsyncRead for SimTcpStream {
     cx: &mut Context<'_>,
     buf: &mut [u8],
   ) -> Poll<io::Result<usize>> {
-    poll_read_id(&self.shared, self.stream, self.side, cx, buf, false)
+    poll_read_id(&self.shared, self.stream, self.side, cx, buf, false, None)
   }
 }
 
@@ -532,7 +570,15 @@ impl ::tokio::io::AsyncRead for SimTcpStream {
     buf: &mut ::tokio::io::ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
     let unfilled = buf.initialize_unfilled();
-    match poll_read_id(&self.shared, self.stream, self.side, cx, unfilled, false) {
+    match poll_read_id(
+      &self.shared,
+      self.stream,
+      self.side,
+      cx,
+      unfilled,
+      false,
+      None,
+    ) {
       Poll::Ready(Ok(n)) => {
         buf.advance(n);
         Poll::Ready(Ok(()))
@@ -581,7 +627,7 @@ impl futures_util::AsyncRead for SimOwnedReadHalf {
     cx: &mut Context<'_>,
     buf: &mut [u8],
   ) -> Poll<io::Result<usize>> {
-    poll_read_id(&self.shared, self.stream, self.side, cx, buf, false)
+    poll_read_id(&self.shared, self.stream, self.side, cx, buf, false, None)
   }
 }
 
@@ -592,7 +638,15 @@ impl ::tokio::io::AsyncRead for SimOwnedReadHalf {
     buf: &mut ::tokio::io::ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
     let unfilled = buf.initialize_unfilled();
-    match poll_read_id(&self.shared, self.stream, self.side, cx, unfilled, false) {
+    match poll_read_id(
+      &self.shared,
+      self.stream,
+      self.side,
+      cx,
+      unfilled,
+      false,
+      None,
+    ) {
       Poll::Ready(Ok(n)) => {
         buf.advance(n);
         Poll::Ready(Ok(()))
@@ -675,7 +729,7 @@ impl OwnedReadHalf for SimOwnedReadHalf {
   }
 
   async fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| poll_read_id(&self.shared, self.stream, self.side, cx, buf, true)).await
+    poll_fn(|cx| poll_read_id(&self.shared, self.stream, self.side, cx, buf, true, None)).await
   }
 }
 
@@ -731,7 +785,43 @@ impl TcpStream for SimTcpStream {
   }
 
   async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| poll_read_id(&self.shared, self.stream, self.side, cx, buf, true)).await
+    struct PeekGuard {
+      shared: Arc<Shared>,
+      stream: u64,
+      other: usize,
+      token: Option<u64>,
+    }
+    impl Drop for PeekGuard {
+      fn drop(&mut self) {
+        if let Some(tok) = self.token.take() {
+          let old = self.shared.with(|st| {
+            st.net
+              .tcp_streams
+              .get_mut(&self.stream)
+              .and_then(|s| s.lines[self.other].read_waiters.remove(tok))
+          });
+          drop(old);
+        }
+      }
+    }
+    let mut guard = PeekGuard {
+      shared: self.shared.clone(),
+      stream: self.stream,
+      other: 1 - self.side,
+      token: None,
+    };
+    poll_fn(|cx| {
+      poll_read_id(
+        &guard.shared,
+        guard.stream,
+        self.side,
+        cx,
+        buf,
+        true,
+        Some(&mut guard.token),
+      )
+    })
+    .await
   }
 
   fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -1041,6 +1131,7 @@ fn poll_read_id(
   cx: &mut Context<'_>,
   buf: &mut [u8],
   peek: bool,
+  waiter_token: Option<&mut Option<u64>>,
 ) -> Poll<io::Result<usize>> {
   let other = 1 - side;
   let (poll, wakers, old_waker, again) = shared.with(|st| {
@@ -1158,9 +1249,12 @@ fn poll_read_id(
       return (Poll::Ready(Ok(0)), wakers, None, false);
     }
 
-    let old = st.net.tcp_streams.get_mut(&stream).unwrap().lines[other]
-      .read_waker
-      .replace(cx.waker().clone());
+    let tok = waiter_token.map(|slot| *slot.get_or_insert_with(|| st.next_id()));
+    let ln = &mut st.net.tcp_streams.get_mut(&stream).unwrap().lines[other];
+    let old = match tok {
+      Some(t) => ln.read_waiters.insert(t, cx.waker().clone()),
+      None => ln.read_waiters.set_slot(cx.waker().clone()),
+    };
     (Poll::Pending, wakers, old, false)
   });
   drop(old_waker);
@@ -1618,9 +1712,7 @@ pub(crate) fn arrive(st: &mut State, stream_id: u64, line: usize, wakers: &mut V
         let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
         if s.ends[dst].reading {
           s.lines[line].arrived.extend(bytes);
-          if let Some(w) = s.lines[line].read_waker.take() {
-            wakers.push(w);
-          }
+          s.lines[line].read_waiters.wake_all(wakers);
         } else {
           // Behind `shutdown(Read)`, arriving octets are discarded as if read without a reset.
           if let Some(w) = s.lines[line].write_waker.take() {
@@ -1631,9 +1723,7 @@ pub(crate) fn arrive(st: &mut State, stream_id: u64, line: usize, wakers: &mut V
       What::End => {
         let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
         s.lines[line].ended = true;
-        if let Some(w) = s.lines[line].read_waker.take() {
-          wakers.push(w);
-        }
+        s.lines[line].read_waiters.wake_all(wakers);
       }
       What::Reset => {
         let discard = st.net.rst_discards_unread;
@@ -1643,9 +1733,7 @@ pub(crate) fn arrive(st: &mut State, stream_id: u64, line: usize, wakers: &mut V
           if discard {
             s.lines[line].arrived.clear();
           }
-          if let Some(w) = s.lines[line].read_waker.take() {
-            wakers.push(w);
-          }
+          s.lines[line].read_waiters.wake_all(wakers);
           s.lines[dst].under_way.clear();
           s.lines[dst].stuck_since = None;
           if let Some(w) = s.lines[dst].write_waker.take() {
@@ -1794,9 +1882,7 @@ pub(crate) fn give_up(
       if let Some(w) = s.lines[line].write_waker.take() {
         wakers.push(w);
       }
-      if let Some(w) = s.lines[1 - line].read_waker.take() {
-        wakers.push(w);
-      }
+      s.lines[1 - line].read_waiters.wake_all(wakers);
     }
     (akey, gkey)
   };
@@ -1843,9 +1929,7 @@ pub(crate) fn let_go(
     s.ends[end].handles = 0;
     s.ends[end].reading = false;
     s.ends[end].writing = false;
-    if let Some(w) = s.lines[other].read_waker.take() {
-      wakers.push(w);
-    }
+    s.lines[other].read_waiters.wake_all(wakers);
     if let Some(w) = s.lines[end].write_waker.take() {
       wakers.push(w);
     }
@@ -1918,9 +2002,7 @@ fn shutdown_locked(
     let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
     if matches!(how, Shutdown::Read | Shutdown::Both) {
       s.ends[side].reading = false;
-      if let Some(w) = s.lines[1 - side].read_waker.take() {
-        wakers.push(w);
-      }
+      s.lines[1 - side].read_waiters.wake_all(wakers);
     }
     if matches!(how, Shutdown::Write | Shutdown::Both) && s.ends[side].writing {
       s.ends[side].writing = false;
@@ -1975,9 +2057,7 @@ pub(crate) fn handle_tcp_rebind_reset(
     if discard {
       s.lines[other].arrived.clear();
     }
-    if let Some(w) = s.lines[other].read_waker.take() {
-      wakers.push(w);
-    }
+    s.lines[other].read_waiters.wake_all(wakers);
     s.lines[end].under_way.clear();
     s.lines[end].stuck_since = None;
     if let Some(w) = s.lines[end].write_waker.take() {
@@ -2113,7 +2193,7 @@ pub(crate) fn handle_tcp_connect(
     give_up_after,
     arrive_key: None,
     give_up_key: None,
-    read_waker: None,
+    read_waiters: Waiters::default(),
     write_waker: None,
   };
 
@@ -2133,9 +2213,7 @@ pub(crate) fn handle_tcp_connect(
       stream_id,
       peer_addr: peer_from_client,
     });
-    if let Some(w) = ln.accept_waker.take() {
-      wakers.push(w);
-    }
+    ln.accept_waiters.wake_all(wakers);
   }
 
   if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {

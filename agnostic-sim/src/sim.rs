@@ -315,9 +315,10 @@ fn drain_cancels(run: &Run) {
     for id in cancels {
       let removed_task = run.tasks.borrow_mut().remove(&id);
       if let Some(mut task) = removed_task {
-        lock(&run.shared.woken).ids.remove(&id);
+        run.shared.retire_task(id);
         run.shared.with(|st| {
           st.weights.remove(&id);
+          st.task_hosts.remove(&id);
           st.digest.feed(b'x', id);
           st.note(Note::Cancel(id));
           st.trace("cancel");
@@ -568,6 +569,7 @@ fn poll_spawned(run: &Run, id: u64) -> u64 {
       run.tasks.borrow_mut().insert(id, task);
     }
     Ok(Poll::Ready(())) => {
+      run.shared.retire_task(id);
       drop(fut);
       drop(task);
       run.shared.with(|st| {
@@ -579,6 +581,7 @@ fn poll_spawned(run: &Run, id: u64) -> u64 {
       }
     }
     Err(payload) => {
+      run.shared.retire_task(id);
       drop(fut);
       let msg = panic_message(&*payload);
       let fail_cb = task.fail.take();
@@ -664,9 +667,7 @@ fn teardown_host(run: &Run, host_id: u64, silent: bool) {
         if st.net.tcp_bind_index.get(&(ln.host_id, ln.addr)) == Some(&lid) {
           st.net.tcp_bind_index.remove(&(ln.host_id, ln.addr));
         }
-        if let Some(w) = ln.accept_waker.take() {
-          wakers.push(w);
-        }
+        ln.accept_waiters.wake_all(&mut wakers);
         for pending in ln.queue {
           if let Some(s) = st.net.tcp_streams.get_mut(&pending.stream_id) {
             s.ends[1].handles = 0;
@@ -722,12 +723,8 @@ fn teardown_host(run: &Run, host_id: u64, silent: bool) {
             st.net.udp_bind_index.remove(&(sock.host_id, sock.addr));
           }
         }
-        if let Some(w) = sock.recv_waker.take() {
-          wakers.push(w);
-        }
-        if let Some(w) = sock.send_waker.take() {
-          wakers.push(w);
-        }
+        sock.recv_waiters.wake_all(&mut wakers);
+        sock.send_waiters.wake_all(&mut wakers);
       }
     }
 
@@ -753,6 +750,7 @@ fn teardown_host(run: &Run, host_id: u64, silent: bool) {
   {
     let mut woken = lock(&run.shared.woken);
     for &tid in &task_ids {
+      woken.living.remove(&tid);
       woken.ids.remove(&tid);
     }
   }
@@ -789,6 +787,9 @@ fn teardown_host(run: &Run, host_id: u64, silent: bool) {
     }
   }
 
+  for &tid in &task_ids {
+    run.shared.retire_task(tid);
+  }
   let removed_due = run.shared.with(|st| {
     for &tid in &task_ids {
       st.weights.remove(&tid);
@@ -879,6 +880,7 @@ fn start_host(run: &Run, host_id: u64) {
       kind: "host",
     },
   );
+  run.shared.register_task(task_id);
   run.shared.wake(task_id);
 }
 

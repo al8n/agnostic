@@ -217,6 +217,36 @@ pub(crate) const DEFAULT_UDP_QUEUE_BYTES: usize = 256 * 1024;
 const EPHEMERAL_START: u16 = 32_768;
 const EPHEMERAL_SPAN: u64 = 32_768;
 
+/// Waiter set for a socket direction: one slot for `poll_*` methods plus an independent list
+/// keyed by waiter token for `&self` async futures (`accept`, `recv_from`, `peek`, …).
+#[derive(Default)]
+pub(crate) struct Waiters {
+  slot: Option<Waker>,
+  list: BTreeMap<u64, Waker>,
+}
+
+impl Waiters {
+  pub(crate) fn set_slot(&mut self, waker: Waker) -> Option<Waker> {
+    self.slot.replace(waker)
+  }
+
+  pub(crate) fn insert(&mut self, token: u64, waker: Waker) -> Option<Waker> {
+    self.list.insert(token, waker)
+  }
+
+  pub(crate) fn remove(&mut self, token: u64) -> Option<Waker> {
+    self.list.remove(&token)
+  }
+
+  pub(crate) fn wake_all(&mut self, out: &mut Vec<Waker>) {
+    if let Some(w) = self.slot.take() {
+      out.push(w);
+    }
+    out.extend(self.list.values().cloned());
+    self.list.clear();
+  }
+}
+
 /// An inbound TCP connection waiting in a listener's accept queue.
 pub(crate) struct PendingAccept {
   pub(crate) stream_id: u64,
@@ -232,7 +262,7 @@ pub(crate) struct ListenerState {
   pub(crate) closed: bool,
   pub(crate) backlog: usize,
   pub(crate) queue: VecDeque<PendingAccept>,
-  pub(crate) accept_waker: Option<Waker>,
+  pub(crate) accept_waiters: Waiters,
 }
 
 /// Stays in the table until both ends have no handles, are no longer `Open`, and neither line has
@@ -286,7 +316,7 @@ pub(crate) struct Line {
   pub(crate) give_up_after: Duration,
   pub(crate) arrive_key: Option<(Duration, u64)>,
   pub(crate) give_up_key: Option<(Duration, u64)>,
-  pub(crate) read_waker: Option<Waker>,
+  pub(crate) read_waiters: Waiters,
   pub(crate) write_waker: Option<Waker>,
 }
 
@@ -332,8 +362,8 @@ pub(crate) struct UdpState {
   pub(crate) recv_cap: usize,
   pub(crate) send_cap: usize,
   pub(crate) pending_err: Option<std::io::ErrorKind>,
-  pub(crate) recv_waker: Option<Waker>,
-  pub(crate) send_waker: Option<Waker>,
+  pub(crate) recv_waiters: Waiters,
+  pub(crate) send_waiters: Waiters,
   pub(crate) ttl: u32,
   pub(crate) broadcast: bool,
   pub(crate) only_v6: bool,

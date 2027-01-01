@@ -95,6 +95,7 @@ pub(crate) enum Due {
 }
 
 pub(crate) struct Woken {
+  pub(crate) living: BTreeSet<u64>,
   pub(crate) ids: BTreeSet<u64>,
   pub(crate) foreign: bool,
   pub(crate) over: bool,
@@ -387,8 +388,11 @@ pub(crate) struct Shared {
 
 impl Shared {
   pub(crate) fn new(options: &Options, record: bool) -> Arc<Self> {
+    let mut living = BTreeSet::new();
+    living.insert(MAIN);
     Arc::new(Self {
       woken: Mutex::new(Woken {
+        living,
         ids: BTreeSet::new(),
         foreign: false,
         over: false,
@@ -402,9 +406,22 @@ impl Shared {
     f(&mut lock(&self.state))
   }
 
-  pub(crate) fn wake(&self, id: u64) {
+  pub(crate) fn register_task(&self, id: u64) {
     let mut woken = lock(&self.woken);
     if !woken.over {
+      woken.living.insert(id);
+    }
+  }
+
+  pub(crate) fn retire_task(&self, id: u64) {
+    let mut woken = lock(&self.woken);
+    woken.living.remove(&id);
+    woken.ids.remove(&id);
+  }
+
+  pub(crate) fn wake(&self, id: u64) {
+    let mut woken = lock(&self.woken);
+    if !woken.over && woken.living.contains(&id) {
       woken.ids.insert(id);
     }
   }
@@ -495,7 +512,9 @@ impl Wake for TaskWaker {
       woken.foreign = true;
       return;
     }
-    woken.ids.insert(self.id);
+    if woken.living.contains(&self.id) {
+      woken.ids.insert(self.id);
+    }
   }
 }
 

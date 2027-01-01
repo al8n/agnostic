@@ -528,6 +528,7 @@ impl AsyncSpawner for SimSpawner {
         kind: "spawn",
       },
     );
+    run.shared.register_task(id);
     run.shared.wake(id);
     SimJoinHandle {
       id,
@@ -615,6 +616,7 @@ impl AsyncLocalSpawner for SimSpawner {
         kind: "spawn_local",
       },
     );
+    run.shared.register_task(id);
     run.shared.wake(id);
     SimLocalJoinHandle {
       id,
@@ -816,6 +818,7 @@ where
       kind: "spawn_after",
     },
   );
+  run.shared.register_task(id);
   run.shared.wake(id);
   SimAfterHandle { shared }
 }

@@ -18,7 +18,8 @@ use crate::{
     resolve_bind_addr, route_host, to_internal_addr,
   },
   net::{
-    DEFAULT_UDP_QUEUE_BYTES, Ecn, InboundDatagram, NetEvent, NetState, UdpState, dummy_listener,
+    DEFAULT_UDP_QUEUE_BYTES, Ecn, InboundDatagram, NetEvent, NetState, UdpState, Waiters,
+    dummy_listener,
   },
   runtime::SimRuntime,
   tcp::wake_all,
@@ -119,12 +120,8 @@ impl Drop for SimUdpSocket {
         sock.ref_count = sock.ref_count.saturating_sub(1);
         if sock.ref_count == 0 {
           sock.closed = true;
-          if let Some(w) = sock.recv_waker.take() {
-            wakers.push(w);
-          }
-          if let Some(w) = sock.send_waker.take() {
-            wakers.push(w);
-          }
+          sock.recv_waiters.wake_all(&mut wakers);
+          sock.send_waiters.wake_all(&mut wakers);
           true
         } else {
           false
@@ -202,8 +199,8 @@ impl SimUdpSocket {
             recv_cap: DEFAULT_UDP_QUEUE_BYTES,
             send_cap: DEFAULT_UDP_QUEUE_BYTES,
             pending_err: None,
-            recv_waker: None,
-            send_waker: None,
+            recv_waiters: Waiters::default(),
+            send_waiters: Waiters::default(),
             ttl: 64,
             broadcast: false,
             only_v6: false,
@@ -307,7 +304,7 @@ impl SimUdpSocket {
           None,
         );
       }
-      let old = sock.recv_waker.replace(cx.waker().clone());
+      let old = sock.recv_waiters.set_slot(cx.waker().clone());
       (Poll::Pending, old)
     });
     drop(old_waker);
@@ -366,8 +363,8 @@ impl UdpSocket for SimUdpSocket {
             recv_cap: DEFAULT_UDP_QUEUE_BYTES,
             send_cap: DEFAULT_UDP_QUEUE_BYTES,
             pending_err: None,
-            recv_waker: None,
-            send_waker: None,
+            recv_waiters: Waiters::default(),
+            send_waiters: Waiters::default(),
             ttl: 64,
             broadcast: false,
             only_v6: false,
@@ -435,13 +432,13 @@ impl UdpSocket for SimUdpSocket {
   }
 
   async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| poll_recv_udp(&self.shared, self.id, cx, buf, false))
+    recv_udp_async(&self.shared, self.id, buf, false)
       .await
       .map(|(n, _)| n)
   }
 
   async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    poll_fn(|cx| poll_recv_udp(&self.shared, self.id, cx, buf, false)).await
+    recv_udp_async(&self.shared, self.id, buf, false).await
   }
 
   async fn send(&self, buf: &[u8]) -> io::Result<usize> {
@@ -465,13 +462,13 @@ impl UdpSocket for SimUdpSocket {
   }
 
   async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| poll_recv_udp(&self.shared, self.id, cx, buf, true))
+    recv_udp_async(&self.shared, self.id, buf, true)
       .await
       .map(|(n, _)| n)
   }
 
   async fn peek_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    poll_fn(|cx| poll_recv_udp(&self.shared, self.id, cx, buf, true)).await
+    recv_udp_async(&self.shared, self.id, buf, true).await
   }
 
   fn join_multicast_v4(&self, _: Ipv4Addr, _: Ipv4Addr) -> io::Result<()> {
@@ -662,7 +659,7 @@ impl UdpSocket for SimUdpSocket {
     cx: &mut Context<'_>,
     buf: &mut [u8],
   ) -> Poll<io::Result<(usize, SocketAddr)>> {
-    poll_recv_udp(&self.shared, self.id, cx, buf, false)
+    poll_recv_udp(&self.shared, self.id, cx, buf, false, None)
   }
 
   fn poll_send_to(
@@ -682,12 +679,55 @@ impl UdpSocket for SimUdpSocket {
   }
 }
 
+async fn recv_udp_async(
+  shared: &Arc<Shared>,
+  id: u64,
+  buf: &mut [u8],
+  peek: bool,
+) -> io::Result<(usize, SocketAddr)> {
+  struct UdpRecvGuard {
+    shared: Arc<Shared>,
+    id: u64,
+    token: Option<u64>,
+  }
+  impl Drop for UdpRecvGuard {
+    fn drop(&mut self) {
+      if let Some(tok) = self.token.take() {
+        let old = self.shared.with(|st| {
+          st.net
+            .udp_sockets
+            .get_mut(&self.id)
+            .and_then(|s| s.recv_waiters.remove(tok))
+        });
+        drop(old);
+      }
+    }
+  }
+  let mut guard = UdpRecvGuard {
+    shared: shared.clone(),
+    id,
+    token: None,
+  };
+  poll_fn(|cx| {
+    poll_recv_udp(
+      &guard.shared,
+      guard.id,
+      cx,
+      buf,
+      peek,
+      Some(&mut guard.token),
+    )
+  })
+  .await
+}
+
 fn poll_recv_udp(
   shared: &Arc<Shared>,
   id: u64,
   cx: &mut Context<'_>,
   buf: &mut [u8],
   peek: bool,
+  waiter_token: Option<&mut Option<u64>>,
 ) -> Poll<io::Result<(usize, SocketAddr)>> {
   let (res, old_waker) = shared.with(|st| {
     let Some(sock) = st.net.udp_sockets.get_mut(&id) else {
@@ -700,7 +740,10 @@ fn poll_recv_udp(
       );
     };
     if let Some(kind) = sock.pending_err.take() {
-      return (Poll::Ready(Err(io::Error::from(kind))), None);
+      let old = waiter_token
+        .and_then(|slot| slot.take())
+        .and_then(|tok| sock.recv_waiters.remove(tok));
+      return (Poll::Ready(Err(io::Error::from(kind))), old);
     }
     let connected = sock.connected;
     while let Some(front) = sock.recv_buf.front() {
@@ -712,6 +755,9 @@ fn poll_recv_udp(
         }
         continue;
       }
+      let old = waiter_token
+        .and_then(|slot| slot.take())
+        .and_then(|tok| sock.recv_waiters.remove(tok));
       let (copy_len, from) = if peek {
         let n = buf.len().min(front.data.len());
         buf[..n].copy_from_slice(&front.data[..n]);
@@ -723,9 +769,27 @@ fn poll_recv_udp(
         buf[..n].copy_from_slice(&dgram.data[..n]);
         (n, dgram.from)
       };
-      return (Poll::Ready(Ok((copy_len, from))), None);
+      return (Poll::Ready(Ok((copy_len, from))), old);
     }
-    let old = sock.recv_waker.replace(cx.waker().clone());
+    let old = match waiter_token {
+      Some(slot) => {
+        let tok = match *slot {
+          Some(t) => t,
+          None => {
+            let t = st.next_id();
+            *slot = Some(t);
+            t
+          }
+        };
+        st.net
+          .udp_sockets
+          .get_mut(&id)
+          .unwrap()
+          .recv_waiters
+          .insert(tok, cx.waker().clone())
+      }
+      None => sock.recv_waiters.set_slot(cx.waker().clone()),
+    };
     (Poll::Pending, old)
   });
   drop(old_waker);
@@ -903,19 +967,13 @@ pub(crate) fn handle_udp_deliver(
     to: internal_to,
     ecn,
   });
-  if let Some(w) = sock.recv_waker.take() {
-    wakers.push(w);
-  }
+  sock.recv_waiters.wake_all(wakers);
 }
 
 pub(crate) fn handle_udp_refused(st: &mut State, src_id: u64, wakers: &mut Vec<std::task::Waker>) {
   if let Some(sock) = st.net.udp_sockets.get_mut(&src_id) {
     sock.pending_err = Some(io::ErrorKind::ConnectionRefused);
-    if let Some(w) = sock.recv_waker.take() {
-      wakers.push(w);
-    }
-    if let Some(w) = sock.send_waker.take() {
-      wakers.push(w);
-    }
+    sock.recv_waiters.wake_all(wakers);
+    sock.send_waiters.wake_all(wakers);
   }
 }
