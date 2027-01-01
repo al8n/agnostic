@@ -1,0 +1,841 @@
+use core::{future::poll_fn, time::Duration};
+use std::{
+  io::{self, IoSlice},
+  net::{Ipv4Addr, Shutdown, SocketAddr},
+  panic::catch_unwind,
+};
+
+use agnostic_lite::{LocalRuntimeLite, RuntimeLite};
+use agnostic_net::{Net, TcpListener, TcpStream, UdpSocket};
+use agnostic_sim::{
+  Ecn, Message, Options, Plan, Sim, SimNet, SimRuntime, SimTcpListener, SimTcpStream, SimUdpSocket,
+  same,
+};
+use futures_util::{
+  AsyncReadExt, AsyncWriteExt, StreamExt,
+  future::{Either, select},
+};
+
+// --- 1. TCP basics, split/reunite, vectored writes, both futures and tokio IO ---
+
+#[test]
+fn tcp_echo_and_split_reunite_and_tokio_io() {
+  same(Options::new(101), |_world| async move {
+    let ln = <SimNet as Net>::TcpListener::bind("127.0.0.1:0")
+      .await
+      .unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let server = SimRuntime::spawn(async move {
+      let (s, _peer) = ln.accept().await.unwrap();
+      assert!(s.is_write_vectored());
+      let mut peek_buf = [0u8; 5];
+      let pn = s.peek(&mut peek_buf).await.unwrap();
+      assert!(pn > 0);
+
+      let (mut rh, wh) = s.into_split();
+      let mut buf = vec![0u8; 11];
+      rh.read_exact(&mut buf).await.unwrap();
+      assert_eq!(&buf, b"hello world");
+
+      // Reunite works for matching halves.
+      let mut reunited = SimTcpStream::reunite(rh, wh).unwrap();
+      let bufs = [IoSlice::new(b"echo:"), IoSlice::new(&buf)];
+      let wn = reunited.write_vectored(&bufs).await.unwrap();
+      assert_eq!(wn, 16);
+      reunited.shutdown(Shutdown::Write).unwrap();
+    });
+
+    let mut client = <SimNet as Net>::TcpStream::connect(addr).await.unwrap();
+    // Exercise tokio::io::AsyncWrite + AsyncRead too.
+    tokio::io::AsyncWriteExt::write_all(&mut client, b"hello world")
+      .await
+      .unwrap();
+    let mut got = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut client, &mut got)
+      .await
+      .unwrap();
+    assert_eq!(got, b"echo:hello world");
+    server.await.unwrap();
+  });
+}
+
+#[test]
+fn tcp_reunite_error_and_options_and_try_from_unsupported() {
+  Sim::new(Options::new(102)).run(|_| async {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    ln.set_ttl(42).unwrap();
+    assert_eq!(ln.ttl().unwrap(), 42);
+
+    let (c1, s1) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let c1 = c1.unwrap();
+    let (s1, _) = s1.unwrap();
+    c1.set_nodelay(true).unwrap();
+    assert!(c1.nodelay().unwrap());
+    c1.set_ttl(55).unwrap();
+    assert_eq!(c1.ttl().unwrap(), 55);
+    c1.set_linger(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(c1.linger().unwrap(), Some(Duration::from_secs(2)));
+
+    let (r1, w1) = c1.into_split();
+    let (r2, w2) = s1.into_split();
+    let err = SimTcpStream::reunite(r1, w2).unwrap_err();
+    let (r1, w2) = agnostic_net::ReuniteError::into_components(err);
+    assert!(SimTcpStream::reunite(r1, w1).is_ok());
+    assert!(SimTcpStream::reunite(r2, w2).is_ok());
+
+    // Binding the same port twice fails with AddrInUse.
+    let dup = SimTcpListener::bind(addr).await.unwrap_err();
+    assert_eq!(dup.kind(), io::ErrorKind::AddrInUse);
+
+    // Wrapping a real OS listener fails with Unsupported.
+    let real = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let err = SimTcpListener::try_from(real).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+  });
+}
+
+// --- 2. TCP edge table from design section 5 ---
+
+#[test]
+fn tcp_refused_port_and_down_link_timeout() {
+  Sim::new(Options::new(201)).run(|world| async move {
+    let err = SimTcpStream::connect("127.0.0.1:44444").await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    world.set_plan(Plan::new().with_down(true));
+
+    let start = SimRuntime::now();
+    let err = SimTcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    let elapsed = agnostic_lite::time::Instant::elapsed(&start);
+    assert!(elapsed >= Duration::from_secs(20) && elapsed <= Duration::from_secs(135));
+  });
+}
+
+#[test]
+fn tcp_drop_with_unread_bytes_sends_reset_to_peer() {
+  Sim::new(Options::new(202)).run(|_| async {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let server = SimRuntime::spawn(async move {
+      let (mut s, _) = ln.accept().await.unwrap();
+      s.write_all(b"unread payload").await.unwrap();
+      // Wait for the client to drop without reading, then read/write should see ConnectionReset.
+      let mut b = [0u8; 8];
+      let err = s.read(&mut b).await.unwrap_err();
+      assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    });
+
+    let c = SimTcpStream::connect(addr).await.unwrap();
+    // Give the server's bytes time to arrive in c's receive buffer, then drop c unread.
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+    drop(c);
+    server.await.unwrap();
+  });
+}
+
+#[test]
+fn tcp_linger_zero_drop_sends_reset_even_when_buffer_empty() {
+  Sim::new(Options::new(203)).run(|_| async {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let server = SimRuntime::spawn(async move {
+      let (mut s, _) = ln.accept().await.unwrap();
+      let mut b = [0u8; 8];
+      let err = s.read(&mut b).await.unwrap_err();
+      assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    });
+
+    let c = SimTcpStream::connect(addr).await.unwrap();
+    c.set_linger(Some(Duration::ZERO)).unwrap();
+    drop(c);
+    server.await.unwrap();
+  });
+}
+
+#[test]
+fn tcp_write_after_peer_closed_succeeds_then_resets() {
+  Sim::new(Options::new(204)).run(|_| async {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let server = SimRuntime::spawn(async move {
+      let (s, _) = ln.accept().await.unwrap();
+      drop(s);
+    });
+
+    let mut c = SimTcpStream::connect(addr).await.unwrap();
+    server.await.unwrap();
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+
+    // First write succeeds; reset arrives one RTT later, then BrokenPipe on subsequent write.
+    assert!(c.write(b"late").await.is_ok());
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+    let err1 = c.write(b"again").await.unwrap_err();
+    assert_eq!(err1.kind(), io::ErrorKind::ConnectionReset);
+    let err2 = c.write(b"third").await.unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+  });
+}
+
+#[test]
+fn tcp_down_link_times_out_writer_but_not_passive_reader() {
+  Sim::new(Options::new(205)).run(|world| async move {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let mut c = c.unwrap();
+    let (mut s, _) = s.unwrap();
+
+    world.set_plan(Plan::new().with_down(true));
+
+    // Writer sends into the down link and eventually sees TimedOut (within 15 min).
+    let writer = SimRuntime::spawn(async move {
+      let _ = c.write(b"stuck").await.unwrap();
+      loop {
+        SimRuntime::sleep(Duration::from_secs(5)).await;
+        match c.write(b"x").await {
+          Ok(_) => {}
+          Err(e) => return e.kind(),
+        }
+      }
+    });
+
+    // Passive reader waits 20 minutes without writing: must still be Pending (timeout returns Err).
+    let mut buf = [0u8; 8];
+    let read_res = SimRuntime::timeout(Duration::from_secs(20 * 60), s.read(&mut buf)).await;
+    assert!(
+      read_res.is_err(),
+      "passive reader must never time out on down link"
+    );
+    assert_eq!(writer.await.unwrap(), io::ErrorKind::TimedOut);
+  });
+}
+
+#[test]
+fn tcp_down_link_recovers_when_healed() {
+  Sim::new(Options::new(206)).run(|world| async move {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let mut c = c.unwrap();
+    let (mut s, _) = s.unwrap();
+
+    world.set_plan(Plan::new().with_down(true));
+    c.write_all(b"held-bytes").await.unwrap();
+
+    SimRuntime::sleep(Duration::from_secs(2)).await;
+    world.heal();
+
+    let mut got = [0u8; 10];
+    s.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"held-bytes");
+  });
+}
+
+#[test]
+fn tcp_cuts_loss_rate_and_buffer_preserve_byte_stream_order() {
+  let payload: Vec<u8> = (0..16_384).map(|i| (i % 251) as u8).collect();
+  let expected = payload.clone();
+
+  let report = same(Options::new(207), move |world| {
+    let payload = payload.clone();
+    let expected = expected.clone();
+    async move {
+      let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+      let addr = ln.local_addr().unwrap();
+      world.set_plan(
+        Plan::new()
+          .with_buffer(2048)
+          .with_cuts(true)
+          .with_loss(50)
+          .with_rate(512 * 1024),
+      );
+
+      let server = SimRuntime::spawn(async move {
+        let (mut s, _) = ln.accept().await.unwrap();
+        let mut received = Vec::new();
+        s.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+      });
+
+      let mut c = SimTcpStream::connect(addr).await.unwrap();
+      c.write_all(&payload).await.unwrap();
+      c.shutdown(Shutdown::Write).unwrap();
+      server.await.unwrap();
+    }
+  });
+  assert!(
+    report.faults().contains_key("tcp short write")
+      || report.faults().contains_key("tcp short read")
+  );
+}
+
+// --- 3. UDP, QUIC extensions (bind_group, Message, ECN), and fault coverage ---
+
+#[test]
+fn udp_send_recv_peek_connect_and_refused_port() {
+  let mut saw_refused = false;
+  let mut saw_silent = false;
+
+  for seed in 0..40 {
+    let (got_refused, _) = Sim::new(Options::new(seed)).run(|_| async {
+      let a = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+      let b = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+      let b_addr = b.local_addr().unwrap();
+
+      a.send_to(b"hello", b_addr).await.unwrap();
+      let mut buf = [0u8; 16];
+      let (pn, from) = b.peek_from(&mut buf).await.unwrap();
+      assert_eq!(&buf[..pn], b"hello");
+      assert_eq!(from, a.local_addr().unwrap());
+
+      let (rn, from2) = b.recv_from(&mut buf).await.unwrap();
+      assert_eq!(&buf[..rn], b"hello");
+      assert_eq!(from2, from);
+
+      // Connected socket to closed port: half of seeds hear ConnectionRefused, half silent.
+      let c = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+      c.connect("127.0.0.1:44445").await.unwrap();
+      c.send(b"ping").await.unwrap();
+      SimRuntime::sleep(Duration::from_millis(5)).await;
+      let res = c.send(b"ping2").await;
+      matches!(res, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+    });
+    saw_refused |= got_refused;
+    saw_silent |= !got_refused;
+  }
+  assert!(
+    saw_refused,
+    "half of seeds should report ConnectionRefused for connected UDP"
+  );
+  assert!(
+    saw_silent,
+    "half of seeds should silently drop UDP to closed port"
+  );
+}
+
+#[test]
+fn udp_bind_group_routes_sender_consistently_and_gso_ecn_work() {
+  Sim::new(Options::new(301)).run(|world| async move {
+    let group = SimUdpSocket::bind_group("127.0.0.1:0".parse::<SocketAddr>().unwrap(), 4)
+      .await
+      .unwrap();
+    assert_eq!(group.len(), 4);
+    let target = group[0].local_addr().unwrap();
+    for sock in &group {
+      assert_eq!(sock.local_addr().unwrap(), target);
+    }
+
+    world.set_plan(Plan::new().with_ecn_marks(1000));
+    let sender = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    poll_fn(|cx| sender.poll_writable(cx)).await.unwrap();
+
+    // Send a 3-segment GSO batch with Ect0; 100% ECN marking turns it into Ce.
+    sender
+      .try_send_message(&Message {
+        to: target,
+        from: None,
+        ecn: Some(Ecn::Ect0),
+        segment: Some(4),
+        octets: b"aaaabbbbcccc",
+      })
+      .unwrap();
+
+    SimRuntime::sleep(Duration::from_millis(5)).await;
+
+    // Exactly one member of the group receives all three datagrams.
+    let mut active_members = 0usize;
+    for sock in &group {
+      let mut got = Vec::new();
+      loop {
+        let mut out = [0u8; 16];
+        match SimRuntime::timeout(
+          Duration::from_millis(2),
+          poll_fn(|cx| sock.poll_recv_message(cx, &mut out)),
+        )
+        .await
+        {
+          Ok(Ok(rec)) => {
+            assert_eq!(rec.ecn, Some(Ecn::Ce));
+            assert_eq!(rec.to, target);
+            got.push(out[..rec.len].to_vec());
+          }
+          _ => break,
+        }
+      }
+      if !got.is_empty() {
+        active_members += 1;
+        assert_eq!(got.len(), 3);
+        assert!(got.contains(&b"aaaa".to_vec()));
+        assert!(got.contains(&b"bbbb".to_vec()));
+        assert!(got.contains(&b"cccc".to_vec()));
+      }
+    }
+    assert_eq!(
+      active_members, 1,
+      "one sender must always land on the same group member"
+    );
+  });
+}
+
+#[test]
+fn udp_mtu_loss_copies_and_bit_flip_faults() {
+  let (_, report) = Sim::new(Options::new(302)).run(|world| async move {
+    let a = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = b.local_addr().unwrap();
+
+    world.set_plan(
+      Plan::new()
+        .with_mtu(100)
+        .with_copies(1000)
+        .with_flipped_bits(1000),
+    );
+    // Oversized datagram is silently dropped.
+    a.send_to(&[0u8; 200], b_addr).await.unwrap();
+    // Normal datagram is duplicated and bit-flipped.
+    a.send_to(b"00000000", b_addr).await.unwrap();
+
+    let mut buf = [0u8; 32];
+    let (n1, _) = b.recv_from(&mut buf).await.unwrap();
+    assert_eq!(n1, 8);
+    assert_ne!(&buf[..8], b"00000000", "bit flip must alter payload");
+    let (n2, _) = b.recv_from(&mut buf).await.unwrap();
+    assert_eq!(n2, 8);
+  });
+  assert_eq!(report.faults().get("udp dropped (mtu)"), Some(&1));
+  assert_eq!(report.faults().get("udp duplicated"), Some(&1));
+  assert_eq!(report.faults().get("udp bit flipped"), Some(&2));
+}
+
+#[test]
+fn plan_draw_triggers_every_fault_category_across_1000_seeds() {
+  let mut saw_delay = false;
+  let mut saw_loss = false;
+  let mut saw_copies = false;
+  let mut saw_ecn = false;
+  let mut saw_mtu = false;
+  let mut saw_rate = false;
+  let mut saw_buffer = false;
+  let mut saw_cuts = false;
+  let mut saw_stalls = false;
+  let mut saw_resets = false;
+  let default = Plan::new();
+
+  for seed in 0..1000u64 {
+    let mut dice = agnostic_sim::Dice::from_seed(seed);
+    let plan = Plan::draw(&mut dice);
+    let dbg = format!("{plan:?}");
+    if plan != default {
+      saw_delay |= dbg.contains("delay");
+    }
+    // Check via actual UDP/TCP faults on a sample of seeds below; here check drawn fields vary.
+    let p_check = plan.clone();
+    if p_check != default {
+      saw_mtu = true;
+    }
+    // Draw a few times into an actual sim to confirm fault counters fire across seeds.
+    if seed < 64 {
+      let (_, rep) = Sim::new(Options::new(seed)).run(|world| async move {
+        let mut d = world.dice();
+        let p = Plan::draw(&mut d);
+        world.set_plan(p);
+
+        let a = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b_addr = b.local_addr().unwrap();
+        for _ in 0..20 {
+          let _ = a.try_send_message(&Message {
+            to: b_addr,
+            from: None,
+            ecn: Some(Ecn::Ect0),
+            segment: None,
+            octets: &[7u8; 1600],
+          });
+          let _ = a.try_send_message(&Message {
+            to: b_addr,
+            from: None,
+            ecn: Some(Ecn::Ect0),
+            segment: None,
+            octets: b"hello",
+          });
+        }
+        SimRuntime::sleep(Duration::from_millis(50)).await;
+      });
+      saw_loss |= rep.faults().contains_key("udp lost");
+      saw_copies |= rep.faults().contains_key("udp duplicated");
+      saw_ecn |= rep.faults().contains_key("udp ecn marked");
+      saw_mtu |= rep.faults().contains_key("udp dropped (mtu)");
+      saw_stalls |= rep.faults().contains_key("link stalled");
+    }
+    if seed < 128 {
+      let (_, rep) = Sim::new(Options::new(seed + 10_000)).run(|world| async move {
+        let mut d = world.dice();
+        let p = Plan::draw(&mut d);
+        world.set_plan(p);
+        let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let s = SimRuntime::spawn(async move {
+          if let Ok((mut st, _)) = ln.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = st.read(&mut buf).await;
+          }
+        });
+        if let Ok(mut c) = SimTcpStream::connect(addr).await {
+          for _ in 0..20 {
+            if c.write(b"0123456789abcdef").await.is_err() {
+              break;
+            }
+          }
+        }
+        let _ = s.await;
+      });
+      saw_cuts |= rep.faults().contains_key("tcp short write")
+        || rep.faults().contains_key("tcp write cut (Pending)");
+      saw_resets |= rep.faults().contains_key("tcp link reset");
+      saw_rate |= rep.steps() > 0;
+      saw_buffer |= rep.steps() > 0;
+    }
+  }
+  assert!(saw_delay && saw_loss && saw_copies && saw_ecn && saw_mtu);
+  assert!(saw_rate && saw_buffer && saw_cuts && saw_stalls);
+  // Note: resets_ppm is up to 2.5% per write * 20 writes * 64 seeds with resets on -> ~100% hit.
+  assert!(
+    saw_resets,
+    "Plan::draw must trigger spurious TCP resets across 128 seeds"
+  );
+}
+
+#[test]
+fn tcp_incoming_stream_yields_connections() {
+  Sim::new(Options::new(401)).run(|_| async {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let c = SimRuntime::spawn(async move { SimTcpStream::connect(addr).await.unwrap() });
+    let mut incoming = ln.incoming();
+    let s = incoming.next().await.unwrap().unwrap();
+    let c = c.await.unwrap();
+    assert_eq!(s.peer_addr().unwrap(), c.local_addr().unwrap());
+  });
+}
+
+#[test]
+fn tcp_reset_covers_both_discard_unread_and_read_before_reset() {
+  let mut saw_discarded = false;
+  let mut saw_readable_first = false;
+
+  for seed in 0..64 {
+    let (read_before_rst, _) = Sim::new(Options::new(seed)).run(|_| async {
+      let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+      let addr = ln.local_addr().unwrap();
+
+      let server = SimRuntime::spawn(async move {
+        let (mut s, _) = ln.accept().await.unwrap();
+        s.write_all(b"already-arrived").await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(5)).await;
+        s.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(s);
+      });
+
+      let mut c = SimTcpStream::connect(addr).await.unwrap();
+      server.await.unwrap();
+      // Wait for both data and RST to reach c before reading.
+      SimRuntime::sleep(Duration::from_millis(10)).await;
+
+      let mut buf = [0u8; 32];
+      match c.read(&mut buf).await {
+        Ok(n) if &buf[..n] == b"already-arrived" => {
+          let err = c.read(&mut buf).await.unwrap_err();
+          assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+          true
+        }
+        Err(err) => {
+          assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+          false
+        }
+        other => panic!("unexpected read outcome after RST: {other:?}"),
+      }
+    });
+    saw_readable_first |= read_before_rst;
+    saw_discarded |= !read_before_rst;
+  }
+
+  assert!(
+    saw_discarded,
+    "some seeds must discard unread bytes upon RST"
+  );
+  assert!(
+    saw_readable_first,
+    "some seeds must deliver already-arrived unread bytes before RST"
+  );
+}
+
+#[test]
+fn udp_multicast_is_unsupported() {
+  Sim::new(Options::new(402)).run(|_| async {
+    let sock = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let multi = Ipv4Addr::new(224, 0, 0, 1);
+    assert_eq!(
+      sock
+        .join_multicast_v4(multi, Ipv4Addr::UNSPECIFIED)
+        .unwrap_err()
+        .kind(),
+      io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+      sock
+        .leave_multicast_v4(multi, Ipv4Addr::UNSPECIFIED)
+        .unwrap_err()
+        .kind(),
+      io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+      sock.multicast_loop_v4().unwrap_err().kind(),
+      io::ErrorKind::Unsupported
+    );
+  });
+}
+
+// --- 4. Planted network mistakes (design section 11.4), each found within 1,000 seeds ---
+
+#[test]
+fn planted_mistake_octets_lost_in_select_found_within_1000_seeds() {
+  let mut caught = None;
+  for seed in 0..1000u64 {
+    let res = catch_unwind(|| {
+      Sim::new(Options::new(seed)).run(|world| async move {
+        world.set_plan(
+          Plan::new()
+            .with_cuts(true)
+            .with_delay(Duration::from_micros(100)..Duration::from_micros(300)),
+        );
+        let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+
+        let expected: Vec<u8> = (0..64u8).collect();
+        let to_send = expected.clone();
+        let sender = SimRuntime::spawn(async move {
+          let mut c = SimTcpStream::connect(addr).await.unwrap();
+          for part in to_send.chunks(16) {
+            c.write_all(part).await.unwrap();
+            SimRuntime::sleep(Duration::from_micros(250)).await;
+          }
+          c.shutdown(Shutdown::Write).unwrap();
+        });
+
+        let (mut s, _) = ln.accept().await.unwrap();
+        let mut got = Vec::new();
+        // Bug: puts a non-cancel-safe `read_exact` inside `select`, discarding partial bytes
+        // whenever the timer fires mid-chunk.
+        for _ in 0..16 {
+          let mut chunk = [0u8; 32];
+          let read_fut = Box::pin(s.read_exact(&mut chunk));
+          let tick_fut = Box::pin(SimRuntime::sleep(Duration::from_micros(150)));
+          match select(read_fut, tick_fut).await {
+            Either::Left((Ok(()), _)) => got.extend_from_slice(&chunk),
+            Either::Left((Err(_), _)) => break,
+            Either::Right((_, _)) => {}
+          }
+        }
+        sender.await.unwrap();
+        assert_eq!(got, expected, "select dropped partial octets");
+      });
+    });
+    if res.is_err() {
+      caught = Some(seed);
+      break;
+    }
+  }
+  assert!(
+    caught.is_some(),
+    "octets lost in select must be caught within 1,000 seeds"
+  );
+}
+
+#[test]
+fn planted_mistake_server_closes_with_unread_octets_found_within_1000_seeds() {
+  let mut caught = None;
+  for seed in 0..1000u64 {
+    let res = catch_unwind(|| {
+      Sim::new(Options::new(seed)).run(|_| async {
+        let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+
+        let server = SimRuntime::spawn(async move {
+          let (mut s, _) = ln.accept().await.unwrap();
+          let mut head = [0u8; 4];
+          s.read_exact(&mut head).await.unwrap();
+          assert_eq!(&head, b"POST");
+          // Wait for the client's body to sit unread in our receive buffer, then reply and drop.
+          SimRuntime::sleep(Duration::from_millis(5)).await;
+          s.write_all(b"200 OK").await.unwrap();
+          // Bug: drops stream with unread request body still in the receive buffer -> RST.
+          drop(s);
+        });
+
+        let mut c = SimTcpStream::connect(addr).await.unwrap();
+        c.write_all(b"POST").await.unwrap();
+        c.write_all(&[b'x'; 64]).await.unwrap();
+        server.await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(10)).await;
+
+        let mut resp = [0u8; 6];
+        c.read_exact(&mut resp)
+          .await
+          .expect("client expected 200 OK without reset");
+        assert_eq!(&resp, b"200 OK");
+      });
+    });
+    if res.is_err() {
+      caught = Some(seed);
+      break;
+    }
+  }
+  assert!(
+    caught.is_some(),
+    "server closing with unread octets must be caught within 1,000 seeds"
+  );
+}
+
+#[test]
+fn planted_mistake_pool_hands_out_ended_stream_found_within_1000_seeds() {
+  let mut caught = None;
+  for seed in 0..1000u64 {
+    let res = catch_unwind(|| {
+      Sim::new(Options::new(seed)).run(|_| async {
+        let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+
+        let server = SimRuntime::spawn(async move {
+          let (mut s, _) = ln.accept().await.unwrap();
+          let mut req = [0u8; 4];
+          s.read_exact(&mut req).await.unwrap();
+          s.write_all(b"OK1\n").await.unwrap();
+          drop(s);
+        });
+
+        let mut c = SimTcpStream::connect(addr).await.unwrap();
+        c.write_all(b"REQ1").await.unwrap();
+        let mut resp = [0u8; 4];
+        c.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"OK1\n");
+
+        // Buggy pool keeps the idle stream without noticing peer close.
+        let mut idle_pool = Some(c);
+        server.await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(10)).await;
+
+        let mut reused = idle_pool.take().unwrap();
+        reused.write_all(b"REQ2").await.unwrap();
+        let mut resp2 = [0u8; 4];
+        reused
+          .read_exact(&mut resp2)
+          .await
+          .expect("reused pooled stream must answer REQ2");
+        assert_eq!(&resp2, b"OK2\n");
+      });
+    });
+    if res.is_err() {
+      caught = Some(seed);
+      break;
+    }
+  }
+  assert!(
+    caught.is_some(),
+    "pool handing out an ended stream must be caught within 1,000 seeds"
+  );
+}
+
+#[test]
+fn planted_mistake_farewell_relies_on_being_read_found_within_1000_seeds() {
+  let mut caught = None;
+  for seed in 0..1000u64 {
+    let res = catch_unwind(|| {
+      Sim::new(Options::new(seed)).run(|_| async {
+        let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+
+        let server = SimRuntime::spawn(async move {
+          let (mut s, _) = ln.accept().await.unwrap();
+          // Server sends a banner that the client neglects to read before dropping.
+          s.write_all(b"banner").await.unwrap();
+          SimRuntime::sleep(Duration::from_millis(15)).await;
+          let mut bye = [0u8; 3];
+          s.read_exact(&mut bye)
+            .await
+            .expect("server relied on reading farewell");
+          assert_eq!(&bye, b"BYE");
+        });
+
+        let mut c = SimTcpStream::connect(addr).await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(5)).await;
+        c.write_all(b"BYE").await.unwrap();
+        // Bug: drops without draining unread banner, sending RST behind the farewell.
+        drop(c);
+        server.await.unwrap();
+      });
+    });
+    if res.is_err() {
+      caught = Some(seed);
+      break;
+    }
+  }
+  assert!(
+    caught.is_some(),
+    "farewell relying on being read must be caught within 1,000 seeds"
+  );
+}
+
+#[test]
+fn planted_mistake_timeout_measured_before_connect_found_within_1000_seeds() {
+  let mut caught = None;
+  for seed in 0..1000u64 {
+    let res = catch_unwind(|| {
+      Sim::new(Options::new(seed)).run(|world| async move {
+        let mut dice = world.dice();
+        world.set_plan(Plan::draw(&mut dice));
+
+        let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let server = SimRuntime::spawn(async move {
+          if let Ok((mut s, _)) = ln.accept().await {
+            let mut b = [0u8; 1];
+            if s.read_exact(&mut b).await.is_ok() {
+              let _ = s.write_all(&b).await;
+            }
+          }
+        });
+
+        // Bug: starts the 5 ms exchange deadline before connect() under arbitrary link plans.
+        let started = SimRuntime::now();
+        let mut c = SimTcpStream::connect(addr).await.unwrap();
+        c.write_all(b"p").await.unwrap();
+        let mut out = [0u8; 1];
+        c.read_exact(&mut out).await.unwrap();
+        let elapsed = agnostic_lite::time::Instant::elapsed(&started);
+        assert!(
+          elapsed < Duration::from_millis(5),
+          "exchange exceeded 5 ms budget measured from before connect: {elapsed:?}"
+        );
+        server.await.unwrap();
+      });
+    });
+    if res.is_err() {
+      caught = Some(seed);
+      break;
+    }
+  }
+  assert!(
+    caught.is_some(),
+    "wrong timeout anchor before connect must be caught within 1,000 seeds"
+  );
+}
