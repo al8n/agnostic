@@ -448,7 +448,7 @@ fn plan_draw_triggers_every_fault_category_across_1000_seeds() {
         let a = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
         let b = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
         let b_addr = b.local_addr().unwrap();
-        for _ in 0..20 {
+        for _ in 0..25 {
           let _ = a.try_send_message(&Message {
             to: b_addr,
             from: None,
@@ -461,7 +461,7 @@ fn plan_draw_triggers_every_fault_category_across_1000_seeds() {
             from: None,
             ecn: Some(Ecn::Ect0),
             segment: None,
-            octets: b"hello",
+            octets: &[9u8; 1000],
           });
         }
         SimRuntime::sleep(Duration::from_millis(50)).await;
@@ -1677,4 +1677,137 @@ fn udp_bind_group_routes_known_senders_to_width_independent_members() {
       );
     }
   }
+}
+
+// --- Letter G: per-direction UDP rate pacing queue with 200ms drop cap ---
+
+#[test]
+fn udp_rate_paces_datagrams_and_drops_when_queue_wait_exceeds_200ms() {
+  let ((arrivals, reverse_fast), rep) = Sim::new(Options::new(901)).run(|world| async move {
+    let a1 = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let a2 = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = b.local_addr().unwrap();
+
+    // 10,000 B/s: each 1,000 B datagram takes 100 ms on the wire.
+    // Sending 10 at once across two sockets on the same host shares one directional queue:
+    // packets 0 (wait 0ms), 1 (wait 100ms), 2 (wait 200ms) enter the line; packets 3..9 would
+    // wait 300ms > 200ms and are dropped.
+    world.set_plan(
+      Plan::new()
+        .with_rate(10_000)
+        .with_delay(Duration::from_millis(1)..Duration::from_millis(1)),
+    );
+    let payload = [b'r'; 1000];
+    let start = world.elapsed();
+    for i in 0..10 {
+      if i % 2 == 0 {
+        a1.send_to(&payload, b_addr).await.unwrap();
+      } else {
+        a2.send_to(&payload, b_addr).await.unwrap();
+      }
+    }
+
+    let mut times = Vec::new();
+    let mut buf = [0u8; 1024];
+    while let Ok(Ok((n, _))) =
+      SimRuntime::timeout(Duration::from_secs(1), b.recv_from(&mut buf)).await
+    {
+      assert_eq!(n, 1000);
+      times.push(world.elapsed() - start);
+    }
+
+    // Separate host pair: forward congestion must not block the reverse direction.
+    let reverse_delay = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let reverse_delay_tx = reverse_delay.clone();
+    let rx_ip_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<Ipv4Addr>));
+    let rx_ip_for_tx = rx_ip_slot.clone();
+    let tx_ip_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<Ipv4Addr>));
+    let tx_ip_for_rx = tx_ip_slot.clone();
+
+    let h_tx = world.host("tx", move || {
+      let rx_ip_for_tx = rx_ip_for_tx.clone();
+      let reverse_delay_tx = reverse_delay_tx.clone();
+      async move {
+        let sock = SimUdpSocket::bind("0.0.0.0:9001").await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(5)).await;
+        let dst_ip = rx_ip_for_tx.lock().unwrap().unwrap();
+        let dst = SocketAddr::new(IpAddr::V4(dst_ip), 9000);
+        let t0 = SimRuntime::now();
+        for _ in 0..8 {
+          sock.send_to(&[b'f'; 1000], dst).await.unwrap();
+        }
+        let mut rbuf = [0u8; 64];
+        let (n, _) = sock.recv_from(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf[..n], b"back");
+        *reverse_delay_tx.lock().unwrap() = Some(SimRuntime::now() - t0);
+      }
+    });
+    let h_rx = world.host("rx", move || {
+      let tx_ip_for_rx = tx_ip_for_rx.clone();
+      async move {
+        let sock = SimUdpSocket::bind("0.0.0.0:9000").await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(6)).await;
+        let dst_ip = tx_ip_for_rx.lock().unwrap().unwrap();
+        sock
+          .send_to(b"back", SocketAddr::new(IpAddr::V4(dst_ip), 9001))
+          .await
+          .unwrap();
+        core::future::pending::<()>().await
+      }
+    });
+    *rx_ip_slot.lock().unwrap() = Some(h_rx.address());
+    *tx_ip_slot.lock().unwrap() = Some(h_tx.address());
+    world.set_plan_between(
+      &h_tx,
+      &h_rx,
+      Plan::new()
+        .with_rate(10_000)
+        .with_delay(Duration::from_millis(1)..Duration::from_millis(1)),
+    );
+    world.set_plan_between(
+      &h_rx,
+      &h_tx,
+      Plan::new()
+        .with_rate(10_000)
+        .with_delay(Duration::from_millis(1)..Duration::from_millis(1)),
+    );
+    h_tx.ended().await;
+    h_rx.kill();
+    h_rx.ended().await;
+
+    let rev = reverse_delay
+      .lock()
+      .unwrap()
+      .expect("tx must receive reverse datagram");
+    (times, rev < Duration::from_millis(50))
+  });
+
+  assert!(
+    reverse_fast,
+    "reverse direction must have its own rate queue and not wait behind forward congestion"
+  );
+  assert_eq!(
+    arrivals.len(),
+    3,
+    "only datagrams waiting <= 200ms should arrive, got {arrivals:?}"
+  );
+  assert!(
+    arrivals[1] >= arrivals[0] + Duration::from_millis(90),
+    "second datagram must be paced behind first: {arrivals:?}"
+  );
+  assert!(
+    arrivals[2] >= arrivals[1] + Duration::from_millis(90),
+    "third datagram must be paced behind second: {arrivals:?}"
+  );
+  assert!(
+    rep
+      .faults()
+      .get(&Fault::UdpDroppedRateQueue)
+      .copied()
+      .unwrap_or(0)
+      >= 7,
+    "rate-queue overflow must be counted as UdpDroppedRateQueue: {:?}",
+    rep.faults().get(&Fault::UdpDroppedRateQueue)
+  );
 }
