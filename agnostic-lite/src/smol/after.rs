@@ -7,7 +7,7 @@ use ::smol::sync::oneshot::Canceled as JoinError;
 
 use crate::{
   AfterHandleError, AsyncAfterSpawner,
-  after::{AfterCore, SlotHandle, SlotPair, new_slot},
+  after::{AfterCore, SlotHandle, SlotPair, checked_deadline, new_slot},
   spawner::AfterHandle,
 };
 
@@ -89,7 +89,7 @@ impl AsyncAfterSpawner for SmolSpawner {
     F: Future + Send + 'static,
   {
     let start = Instant::now();
-    spawn_after_inner(start, start.checked_add(duration), future)
+    spawn_after_inner(start, checked_deadline(start, duration), future)
   }
 
   fn spawn_after_at<F>(instant: Instant, future: F) -> Self::JoinHandle<F::Output>

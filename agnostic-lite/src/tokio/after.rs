@@ -7,7 +7,7 @@ use tokio::task::{JoinError, JoinHandle};
 
 use crate::{
   AfterHandleError, AsyncAfterSpawner,
-  after::{AfterControl, AfterCore, AfterTask},
+  after::{AfterControl, AfterCore, AfterTask, checked_deadline},
   spawner::{AfterHandle, Canceled},
 };
 
@@ -96,7 +96,7 @@ impl AsyncAfterSpawner for TokioSpawner {
     F: Future + Send + 'static,
   {
     let start = ::tokio::time::Instant::now();
-    spawn_after_inner(start, start.checked_add(duration), future)
+    spawn_after_inner(start, checked_deadline(start, duration), future)
   }
 
   fn spawn_after_at<F>(instant: Self::Instant, future: F) -> Self::JoinHandle<F::Output>

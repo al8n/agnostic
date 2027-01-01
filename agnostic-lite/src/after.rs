@@ -45,6 +45,24 @@ fn register_waker(slot: &mut Option<Waker>, cx: &Context<'_>) {
   }
 }
 
+/// Minimum headroom required beyond a finite deadline so runtime timer-wheel rounding (e.g.
+/// sub-millisecond upward rounding) cannot overflow the clock type.
+const DEADLINE_HEADROOM: Duration = Duration::from_secs(1);
+
+#[inline]
+fn fit_deadline<I: Instant>(deadline: Option<I>) -> Option<I> {
+  let deadline = deadline?;
+  deadline.checked_add(DEADLINE_HEADROOM)?;
+  Some(deadline)
+}
+
+/// Returns `start + duration` when it fits in `I` with at least one second of rounding headroom,
+/// otherwise `None` ("never").
+#[inline]
+pub(crate) fn checked_deadline<I: Instant>(start: I, duration: Duration) -> Option<I> {
+  fit_deadline(start.checked_add(duration))
+}
+
 /// Shared control block for a scheduled after-task: one lock, one state, one waker.
 pub(crate) struct AfterControl<I> {
   state: Mutex<State<I>>,
@@ -55,7 +73,7 @@ impl<I: Instant> AfterControl<I> {
     Arc::new(Self {
       state: Mutex::new(State {
         start,
-        deadline,
+        deadline: fit_deadline(deadline),
         phase: Phase::Waiting,
         expired: false,
         stop: None,
@@ -71,7 +89,7 @@ impl<I: Instant> AfterControl<I> {
       if st.phase != Phase::Waiting || st.stop.is_some() {
         return;
       }
-      st.deadline = st.start.checked_add(duration);
+      st.deadline = checked_deadline(st.start, duration);
       st.waker.take()
     };
     if let Some(w) = waker {
