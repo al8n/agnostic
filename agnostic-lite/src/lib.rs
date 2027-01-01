@@ -673,7 +673,8 @@ pub mod tests {
 
   /// Unit test for the [`RuntimeLite::spawn_after`] function
   ///
-  /// The [`AfterHandle`] will be reset to future than the original duration after it is created, and the task will be executed after the reset duration.
+  /// The [`AfterHandle`] is reset to a later duration than the original after it is created; the
+  /// task must not run before the reset deadline and must run once it passes.
   pub async fn spawn_after_reset_to_future_unittest<R: RuntimeLite>() {
     let ctr = Arc::new(AtomicUsize::new(1));
     let ctr1 = ctr.clone();
@@ -684,9 +685,13 @@ pub mod tests {
     R::sleep(Duration::from_millis(500)).await;
     assert_eq!(ctr.load(Ordering::SeqCst), 1);
 
-    handle.reset(Duration::from_millis(1250)); // now delay 1.25s
-    // 750ms remain to the reset deadline (500ms already slept), plus
-    // scheduling grace for the after-task to actually run.
+    handle.reset(Duration::from_millis(2000)); // now delay 2s from start (1.5s left)
+    // Still before the reset deadline (500ms + 750ms = 1250ms < 2000ms) and past the original
+    // 1s deadline: the task must not have run on reset or at the old deadline.
+    R::sleep(Duration::from_millis(750)).await;
+    assert_eq!(ctr.load(Ordering::SeqCst), 1);
+
+    // 750ms remain to the reset deadline, plus scheduling grace for the after-task to actually run.
     R::sleep(Duration::from_millis(750 + 500)).await;
     assert_eq!(ctr.load(Ordering::SeqCst), 2);
   }
