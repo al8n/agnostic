@@ -13,13 +13,24 @@ use std::{
 use agnostic_net::{ToSocketAddrs, UdpSocket};
 
 use crate::{
+  host::{
+    current_host_id, external_from_addr, host_is_alive, host_is_dark, host_is_silent, host_plan_ip,
+    resolve_bind_addr, route_host, to_internal_addr,
+  },
   net::{
-    DEFAULT_UDP_QUEUE_BYTES, Ecn, InboundDatagram, NetEvent, NetState, UdpState, dummy_listener,
+    DEFAULT_UDP_QUEUE_BYTES, Ecn, InboundDatagram, NetEvent, NetState, UDP_DGRAM_OVERHEAD,
+    UdpState, Waiters, dummy_listener,
   },
   runtime::SimRuntime,
   tcp::wake_all,
-  world::{Due, Note, Shared, State, current},
+  world::{Due, Fault, Note, Shared, State, current},
 };
+
+const UDP_MAX_QUEUE_WAIT: Duration = Duration::from_millis(200);
+
+fn dgram_cost(len: usize) -> usize {
+  len.saturating_add(UDP_DGRAM_OVERHEAD)
+}
 
 #[cfg(unix)]
 impl std::os::unix::io::AsFd for SimUdpSocket {
@@ -115,12 +126,8 @@ impl Drop for SimUdpSocket {
         sock.ref_count = sock.ref_count.saturating_sub(1);
         if sock.ref_count == 0 {
           sock.closed = true;
-          if let Some(w) = sock.recv_waker.take() {
-            wakers.push(w);
-          }
-          if let Some(w) = sock.send_waker.take() {
-            wakers.push(w);
-          }
+          sock.recv_waiters.wake_all(&mut wakers);
+          sock.send_waiters.wake_all(&mut wakers);
           true
         } else {
           false
@@ -130,11 +137,11 @@ impl Drop for SimUdpSocket {
       };
       if remove
         && let Some(sock) = st.net.udp_sockets.remove(&self.id)
-        && let Some(list) = st.net.udp_bind_index.get_mut(&sock.addr)
+        && let Some(list) = st.net.udp_bind_index.get_mut(&(sock.host_id, sock.addr))
       {
         list.retain(|&entry| entry != self.id);
         if list.is_empty() {
-          st.net.udp_bind_index.remove(&sock.addr);
+          st.net.udp_bind_index.remove(&(sock.host_id, sock.addr));
         }
       }
       wakers
@@ -151,10 +158,18 @@ impl SimUdpSocket {
       return Ok(Vec::new());
     }
     let run = current();
+    let host_id = current_host_id();
     let shared = run.shared.clone();
     let ids = shared.with(|st| {
+      if !host_is_alive(st, host_id) {
+        return Err(io::Error::new(
+          io::ErrorKind::BrokenPipe,
+          "host is not alive",
+        ));
+      }
+      let address = resolve_bind_addr(st, host_id, address)?;
       let actual_addr = if address.port() == 0 {
-        let Some(port) = st.net.alloc_udp_port(address.ip()) else {
+        let Some(port) = st.net.alloc_udp_port(host_id, address.ip()) else {
           return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             "no ephemeral ports available",
@@ -162,7 +177,7 @@ impl SimUdpSocket {
         };
         SocketAddr::new(address.ip(), port)
       } else {
-        if st.net.udp_bind_index.contains_key(&address) {
+        if st.net.udp_addr_conflicts(host_id, address) {
           return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("address already in use: {address}"),
@@ -179,6 +194,7 @@ impl SimUdpSocket {
           id,
           UdpState {
             id,
+            host_id,
             addr: actual_addr,
             connected: None,
             group_id: Some(group_id),
@@ -189,16 +205,18 @@ impl SimUdpSocket {
             recv_cap: DEFAULT_UDP_QUEUE_BYTES,
             send_cap: DEFAULT_UDP_QUEUE_BYTES,
             pending_err: None,
-            recv_waker: None,
-            send_waker: None,
+            recv_waiters: Waiters::default(),
+            send_waiters: Waiters::default(),
             ttl: 64,
             broadcast: false,
-            only_v6: actual_addr.is_ipv6(),
+            only_v6: false,
           },
         );
         ids.push(id);
       }
-      st.net.udp_bind_index.insert(actual_addr, ids.clone());
+      st.net
+        .udp_bind_index
+        .insert((host_id, actual_addr), ids.clone());
       NetState::digest_addr(&mut st.digest, b'g', actual_addr);
       st.trace("udp_bind_group");
       Ok(ids)
@@ -278,7 +296,7 @@ impl SimUdpSocket {
         return (Poll::Ready(Err(io::Error::from(kind))), None);
       }
       if let Some(dgram) = sock.recv_buf.pop_front() {
-        sock.recv_bytes = sock.recv_bytes.saturating_sub(dgram.data.len());
+        sock.recv_bytes = sock.recv_bytes.saturating_sub(dgram_cost(dgram.data.len()));
         let copy_len = out.len().min(dgram.data.len());
         out[..copy_len].copy_from_slice(&dgram.data[..copy_len]);
         return (
@@ -292,7 +310,7 @@ impl SimUdpSocket {
           None,
         );
       }
-      let old = sock.recv_waker.replace(cx.waker().clone());
+      let old = sock.recv_waiters.set_slot(cx.waker().clone());
       (Poll::Pending, old)
     });
     drop(old_waker);
@@ -306,12 +324,20 @@ impl UdpSocket for SimUdpSocket {
   async fn bind<A: ToSocketAddrs<Self::Runtime>>(addr: A) -> io::Result<Self> {
     let addrs = addr.to_socket_addrs().await?;
     let run = current();
+    let host_id = current_host_id();
     let shared = run.shared.clone();
     let mut last_err = None;
-    for candidate in addrs {
+    for raw_candidate in addrs {
       let bound = shared.with(|st| {
+        if !host_is_alive(st, host_id) {
+          return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "host is not alive",
+          ));
+        }
+        let candidate = resolve_bind_addr(st, host_id, raw_candidate)?;
         let actual_addr = if candidate.port() == 0 {
-          let Some(port) = st.net.alloc_udp_port(candidate.ip()) else {
+          let Some(port) = st.net.alloc_udp_port(host_id, candidate.ip()) else {
             return Err(io::Error::new(
               io::ErrorKind::AddrNotAvailable,
               "no ephemeral ports available",
@@ -319,7 +345,7 @@ impl UdpSocket for SimUdpSocket {
           };
           SocketAddr::new(candidate.ip(), port)
         } else {
-          if st.net.udp_bind_index.contains_key(&candidate) {
+          if st.net.udp_addr_conflicts(host_id, candidate) {
             return Err(io::Error::new(
               io::ErrorKind::AddrInUse,
               format!("address already in use: {candidate}"),
@@ -332,6 +358,7 @@ impl UdpSocket for SimUdpSocket {
           id,
           UdpState {
             id,
+            host_id,
             addr: actual_addr,
             connected: None,
             group_id: None,
@@ -342,14 +369,16 @@ impl UdpSocket for SimUdpSocket {
             recv_cap: DEFAULT_UDP_QUEUE_BYTES,
             send_cap: DEFAULT_UDP_QUEUE_BYTES,
             pending_err: None,
-            recv_waker: None,
-            send_waker: None,
+            recv_waiters: Waiters::default(),
+            send_waiters: Waiters::default(),
             ttl: 64,
             broadcast: false,
-            only_v6: actual_addr.is_ipv6(),
+            only_v6: false,
           },
         );
-        st.net.udp_bind_index.insert(actual_addr, vec![id]);
+        st.net
+          .udp_bind_index
+          .insert((host_id, actual_addr), vec![id]);
         NetState::digest_addr(&mut st.digest, b'u', actual_addr);
         st.trace("udp_bind");
         Ok(id)
@@ -409,13 +438,13 @@ impl UdpSocket for SimUdpSocket {
   }
 
   async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| poll_recv_udp(&self.shared, self.id, cx, buf, true, false))
+    recv_udp_async(&self.shared, self.id, buf, false)
       .await
       .map(|(n, _)| n)
   }
 
   async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    poll_fn(|cx| poll_recv_udp(&self.shared, self.id, cx, buf, false, false)).await
+    recv_udp_async(&self.shared, self.id, buf, false).await
   }
 
   async fn send(&self, buf: &[u8]) -> io::Result<usize> {
@@ -439,13 +468,13 @@ impl UdpSocket for SimUdpSocket {
   }
 
   async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| poll_recv_udp(&self.shared, self.id, cx, buf, true, true))
+    recv_udp_async(&self.shared, self.id, buf, true)
       .await
       .map(|(n, _)| n)
   }
 
   async fn peek_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    poll_fn(|cx| poll_recv_udp(&self.shared, self.id, cx, buf, false, true)).await
+    recv_udp_async(&self.shared, self.id, buf, true).await
   }
 
   fn join_multicast_v4(&self, _: Ipv4Addr, _: Ipv4Addr) -> io::Result<()> {
@@ -636,7 +665,7 @@ impl UdpSocket for SimUdpSocket {
     cx: &mut Context<'_>,
     buf: &mut [u8],
   ) -> Poll<io::Result<(usize, SocketAddr)>> {
-    poll_recv_udp(&self.shared, self.id, cx, buf, false, false)
+    poll_recv_udp(&self.shared, self.id, cx, buf, false, None)
   }
 
   fn poll_send_to(
@@ -656,13 +685,55 @@ impl UdpSocket for SimUdpSocket {
   }
 }
 
+async fn recv_udp_async(
+  shared: &Arc<Shared>,
+  id: u64,
+  buf: &mut [u8],
+  peek: bool,
+) -> io::Result<(usize, SocketAddr)> {
+  struct UdpRecvGuard {
+    shared: Arc<Shared>,
+    id: u64,
+    token: Option<u64>,
+  }
+  impl Drop for UdpRecvGuard {
+    fn drop(&mut self) {
+      if let Some(tok) = self.token.take() {
+        let old = self.shared.with(|st| {
+          st.net
+            .udp_sockets
+            .get_mut(&self.id)
+            .and_then(|s| s.recv_waiters.remove(tok))
+        });
+        drop(old);
+      }
+    }
+  }
+  let mut guard = UdpRecvGuard {
+    shared: shared.clone(),
+    id,
+    token: None,
+  };
+  poll_fn(|cx| {
+    poll_recv_udp(
+      &guard.shared,
+      guard.id,
+      cx,
+      buf,
+      peek,
+      Some(&mut guard.token),
+    )
+  })
+  .await
+}
+
 fn poll_recv_udp(
   shared: &Arc<Shared>,
   id: u64,
   cx: &mut Context<'_>,
   buf: &mut [u8],
-  filter_connected: bool,
   peek: bool,
+  waiter_token: Option<&mut Option<u64>>,
 ) -> Poll<io::Result<(usize, SocketAddr)>> {
   let (res, old_waker) = shared.with(|st| {
     let Some(sock) = st.net.udp_sockets.get_mut(&id) else {
@@ -675,33 +746,58 @@ fn poll_recv_udp(
       );
     };
     if let Some(kind) = sock.pending_err.take() {
-      return (Poll::Ready(Err(io::Error::from(kind))), None);
+      let old = waiter_token
+        .and_then(|slot| slot.take())
+        .and_then(|tok| sock.recv_waiters.remove(tok));
+      return (Poll::Ready(Err(io::Error::from(kind))), old);
     }
     let connected = sock.connected;
     while let Some(front) = sock.recv_buf.front() {
-      if filter_connected
-        && let Some(peer) = connected
+      if let Some(peer) = connected
         && front.from != peer
       {
         if let Some(dropped) = sock.recv_buf.pop_front() {
-          sock.recv_bytes = sock.recv_bytes.saturating_sub(dropped.data.len());
+          sock.recv_bytes = sock
+            .recv_bytes
+            .saturating_sub(dgram_cost(dropped.data.len()));
         }
         continue;
       }
+      let old = waiter_token
+        .and_then(|slot| slot.take())
+        .and_then(|tok| sock.recv_waiters.remove(tok));
       let (copy_len, from) = if peek {
         let n = buf.len().min(front.data.len());
         buf[..n].copy_from_slice(&front.data[..n]);
         (n, front.from)
       } else {
         let dgram = sock.recv_buf.pop_front().unwrap();
-        sock.recv_bytes = sock.recv_bytes.saturating_sub(dgram.data.len());
+        sock.recv_bytes = sock.recv_bytes.saturating_sub(dgram_cost(dgram.data.len()));
         let n = buf.len().min(dgram.data.len());
         buf[..n].copy_from_slice(&dgram.data[..n]);
         (n, dgram.from)
       };
-      return (Poll::Ready(Ok((copy_len, from))), None);
+      return (Poll::Ready(Ok((copy_len, from))), old);
     }
-    let old = sock.recv_waker.replace(cx.waker().clone());
+    let old = match waiter_token {
+      Some(slot) => {
+        let tok = match *slot {
+          Some(t) => t,
+          None => {
+            let t = st.next_id();
+            *slot = Some(t);
+            t
+          }
+        };
+        st.net
+          .udp_sockets
+          .get_mut(&id)
+          .unwrap()
+          .recv_waiters
+          .insert(tok, cx.waker().clone())
+      }
+      None => sock.recv_waiters.set_slot(cx.waker().clone()),
+    };
     (Poll::Pending, old)
   });
   drop(old_waker);
@@ -721,33 +817,55 @@ fn send_datagram(
     let sock = st
       .net
       .udp_sockets
-      .get_mut(&src_id)
+      .get(&src_id)
       .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "udp socket closed"))?;
-    if let Some(kind) = sock.pending_err.take() {
+    let src_host = sock.host_id;
+    let sock_addr = sock.addr;
+    if host_is_silent(st, src_host) {
+      return Ok(buf.len());
+    }
+    if let Some(kind) = st
+      .net
+      .udp_sockets
+      .get_mut(&src_id)
+      .unwrap()
+      .pending_err
+      .take()
+    {
       return Err(io::Error::from(kind));
     }
-    let from = explicit_from.unwrap_or_else(|| NetState::canonical_target(sock.addr));
-    let plan = st.net.plan_for(from.ip(), target.ip());
+    let dst_host = route_host(st, src_host, target);
+    let from = explicit_from
+      .unwrap_or_else(|| external_from_addr(st, src_host, dst_host, sock_addr, target));
+    let plan = if let Some(dh) = dst_host {
+      let s_ip = host_plan_ip(st, src_host, from.ip());
+      let d_ip = host_plan_ip(st, dh, target.ip());
+      st.net.plan_for_hosts(src_host, s_ip, dh, d_ip)
+    } else {
+      st.net.default_plan.clone()
+    };
 
     st.digest.feed(b'U', buf.len() as u64);
+    NetState::digest_addr(&mut st.digest, b'F', from);
+    NetState::digest_addr(&mut st.digest, b'T', target);
     st.digest.bytes(buf);
     st.note(Note::UdpSend(buf.len()));
 
     if plan.down {
-      st.count("udp dropped (link down)");
+      st.count(Fault::UdpDroppedLinkDown);
       return Ok(buf.len());
     }
     if buf.len() > plan.mtu {
-      st.count("udp dropped (mtu)");
+      st.count(Fault::UdpDroppedMtu);
       return Ok(buf.len());
     }
     if plan.loss > 0 && st.net.link_rng.below(1000) < u64::from(plan.loss) {
-      st.count("udp lost");
+      st.count(Fault::UdpLost);
       return Ok(buf.len());
     }
 
     let copies = if plan.copies > 0 && st.net.link_rng.below(1000) < u64::from(plan.copies) {
-      st.count("udp duplicated");
+      st.count(Fault::UdpDuplicated);
       2
     } else {
       1
@@ -762,35 +880,55 @@ fn send_datagram(
         let idx = st.net.link_rng.below(data.len() as u64) as usize;
         let bit = 1u8 << (st.net.link_rng.below(8) as u8);
         data[idx] ^= bit;
-        st.count("udp bit flipped");
+        st.count(Fault::UdpBitFlipped);
       }
       let out_ecn = if plan.ecn_marks > 0
         && matches!(ecn, Some(Ecn::Ect0 | Ecn::Ect1 | Ecn::Ce))
         && st.net.link_rng.below(1000) < u64::from(plan.ecn_marks)
       {
-        st.count("udp ecn marked");
+        st.count(Fault::UdpEcnMarked);
         Some(Ecn::Ce)
       } else {
         ecn
       };
 
-      let mut delay = st.net.draw_delay(&plan);
-      if plan.rate > 0 && !data.is_empty() {
-        let tx_ns = (u128::from(data.len() as u64) * 1_000_000_000) / u128::from(plan.rate);
-        delay = delay.saturating_add(Duration::from_nanos(
+      let prop_delay = st.net.draw_delay(&plan);
+      let mut depart = st.now;
+      if plan.rate > 0 {
+        let rate_key = (src_host, dst_host.unwrap_or(u64::MAX));
+        let busy = st
+          .net
+          .udp_busy_until
+          .get(&rate_key)
+          .copied()
+          .unwrap_or(st.now)
+          .max(st.now);
+        if busy.saturating_sub(st.now) > UDP_MAX_QUEUE_WAIT {
+          st.count(Fault::UdpDroppedRateQueue);
+          continue;
+        }
+        let tx_ns = if data.is_empty() {
+          0
+        } else {
+          (u128::from(data.len() as u64) * 1_000_000_000) / u128::from(plan.rate)
+        };
+        depart = busy.saturating_add(Duration::from_nanos(
           u64::try_from(tx_ns).unwrap_or(u64::MAX),
         ));
+        st.net.udp_busy_until.insert(rate_key, depart);
       }
+      let mut arrival = depart.saturating_add(prop_delay);
       if plan.stalls_ppm > 0 && st.net.link_rng.below(1_000_000) < u64::from(plan.stalls_ppm) {
         let stall = crate::rng::between(&mut st.net.link_rng, plan.stall_duration.clone());
-        delay = delay.saturating_add(stall);
-        st.count("link stalled");
+        arrival = arrival.saturating_add(stall);
+        st.count(Fault::LinkStalled);
       }
 
-      let key = (st.now.saturating_add(delay), st.next_id());
+      let key = (arrival, st.next_id());
       st.due.insert(
         key,
         Due::Net(NetEvent::UdpDeliver {
+          src_host,
           src_id,
           from,
           to: target,
@@ -806,16 +944,23 @@ fn send_datagram(
 
 pub(crate) fn handle_udp_deliver(
   st: &mut State,
-  src_id: u64,
+  (src_host, src_id): (u64, u64),
   from: SocketAddr,
   to: SocketAddr,
   data: Vec<u8>,
   ecn: Option<Ecn>,
   wakers: &mut Vec<std::task::Waker>,
 ) {
-  let Some(dst_id) = st.net.find_udp_target(from, to) else {
-    // Nobody listening on `to`: if sender is connected and this seed reports ICMP unreachable,
-    // queue a delayed ConnectionRefused on the sender.
+  let Some(dst_host) = route_host(st, src_host, to) else {
+    return;
+  };
+  if host_is_dark(st, dst_host) {
+    return;
+  }
+  let internal_to = to_internal_addr(st, dst_host, to);
+  let Some(dst_id) = st.net.find_udp_target(dst_host, from, internal_to) else {
+    // Nobody eligible listening on `to`: if sender is connected and this seed reports ICMP
+    // unreachable, queue a delayed ConnectionRefused on the sender.
     let should_refuse = st.net.udp_hears_refused
       && st
         .net
@@ -823,7 +968,9 @@ pub(crate) fn handle_udp_deliver(
         .get(&src_id)
         .is_some_and(|s| s.connected == Some(to));
     if should_refuse {
-      let plan_rev = st.net.plan_for(to.ip(), from.ip());
+      let d_ip = host_plan_ip(st, dst_host, to.ip());
+      let s_ip = host_plan_ip(st, src_host, from.ip());
+      let plan_rev = st.net.plan_for_hosts(dst_host, d_ip, src_host, s_ip);
       if !plan_rev.down {
         let at = st.now.saturating_add(st.net.draw_delay(&plan_rev));
         let key = (at, st.next_id());
@@ -834,33 +981,31 @@ pub(crate) fn handle_udp_deliver(
     return;
   };
 
+  let cost = dgram_cost(data.len());
   let Some(sock) = st.net.udp_sockets.get_mut(&dst_id) else {
     return;
   };
-  if sock.recv_bytes.saturating_add(data.len()) > sock.recv_cap {
-    st.count("udp dropped (receive queue full)");
+  if sock.recv_bytes.saturating_add(cost) > sock.recv_cap {
+    st.count(Fault::UdpDroppedRecvQueueFull);
     return;
   }
-  sock.recv_bytes = sock.recv_bytes.saturating_add(data.len());
+  sock.recv_bytes = sock.recv_bytes.saturating_add(cost);
   sock.recv_buf.push_back(InboundDatagram {
     data,
     from,
-    to,
+    to: internal_to,
     ecn,
   });
-  if let Some(w) = sock.recv_waker.take() {
-    wakers.push(w);
-  }
+  sock.recv_waiters.wake_all(wakers);
+  st.digest.feed(b'u', dst_id);
+  NetState::digest_addr(&mut st.digest, b'f', from);
+  NetState::digest_addr(&mut st.digest, b't', internal_to);
 }
 
 pub(crate) fn handle_udp_refused(st: &mut State, src_id: u64, wakers: &mut Vec<std::task::Waker>) {
   if let Some(sock) = st.net.udp_sockets.get_mut(&src_id) {
     sock.pending_err = Some(io::ErrorKind::ConnectionRefused);
-    if let Some(w) = sock.recv_waker.take() {
-      wakers.push(w);
-    }
-    if let Some(w) = sock.send_waker.take() {
-      wakers.push(w);
-    }
+    sock.recv_waiters.wake_all(wakers);
+    sock.send_waiters.wake_all(wakers);
   }
 }

@@ -20,7 +20,7 @@ use agnostic_lite::{
   time::{AsyncDelay, AsyncInterval, Instant},
   tokio::TokioRuntime,
 };
-use agnostic_sim::{Options, Sim, SimInstant, SimRuntime, same, seeds};
+use agnostic_sim::{Fault, Options, Sim, SimInstant, SimRuntime, same, seeds};
 use futures_util::StreamExt;
 
 // --- 1. agnostic_lite::tests over SimRuntime ---
@@ -252,7 +252,7 @@ fn fill_random_is_isolated_from_dice_and_respects_no_chance() {
   });
 
   assert_eq!(bytes_a, bytes_b);
-  assert_eq!(rep_b.faults().get("fill_random refused"), Some(&1));
+  assert_eq!(rep_b.faults().get(&Fault::FillRandomRefused), Some(&1));
 }
 
 #[test]
@@ -656,6 +656,399 @@ fn ten_thousand_steps_smoke_and_max_steps_limit() {
     msg.contains("max_steps"),
     "expected max_steps failure, got: {msg}"
   );
+}
+
+#[test]
+fn stale_wake_of_completed_task_does_not_consume_a_step() {
+  struct WakeAndReady;
+  impl Future for WakeAndReady {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+      cx.waker().wake_by_ref();
+      Poll::Ready(())
+    }
+  }
+
+  for seed in 0..16u64 {
+    let (delta, _) = Sim::new(Options::new(seed)).run(|world| async move {
+      let before = world.steps();
+      for _ in 0..10 {
+        let h = SimRuntime::spawn(WakeAndReady);
+        h.await.unwrap();
+      }
+      world.steps() - before
+    });
+    assert_eq!(
+      delta, 20,
+      "seed {seed}: stale self-wakes of completed tasks must not cost phantom steps"
+    );
+  }
+}
+
+#[test]
+fn dropping_completed_handles_does_not_count_cancelled_faults() {
+  for seed in 0..16u64 {
+    let (_, report) = Sim::new(Options::new(seed)).run(|_| async {
+      let h1 = SimRuntime::spawn(async { 1usize });
+      let h2 = SimRuntime::spawn_local(async { 2usize });
+      let h3 = SimRuntime::spawn_blocking(|| 3usize);
+      // Wait well past completion (even with 1s slow closure spike) before dropping handles.
+      SimRuntime::sleep(Duration::from_secs(5)).await;
+      drop(h1);
+      drop(h2);
+      drop(h3);
+    });
+    assert!(
+      !report
+        .faults()
+        .contains_key(&Fault::DroppedHandleCancelledTask),
+      "seed {seed}: finished spawn handle drop must not count as cancelled"
+    );
+    assert!(
+      !report
+        .faults()
+        .contains_key(&Fault::DroppedLocalHandleCancelledTask),
+      "seed {seed}: finished local handle drop must not count as cancelled"
+    );
+    assert!(
+      !report
+        .faults()
+        .contains_key(&Fault::DroppedBlockingHandleCancelledClosure),
+      "seed {seed}: finished blocking handle drop must not count as cancelled"
+    );
+  }
+}
+
+#[test]
+fn exceeded_max_time_names_waiting_tasks() {
+  let err = catch_unwind(|| {
+    Sim::new(Options::new(701).with_max_time(Duration::from_secs(5))).run(|_| async {
+      let h = SimRuntime::spawn(async {
+        SimRuntime::sleep(Duration::from_secs(100)).await;
+      });
+      SimRuntime::sleep(Duration::from_secs(100)).await;
+      h.await.unwrap();
+    });
+  })
+  .expect_err("sleeping past max_time must fail");
+  let msg = panic_str(err);
+  assert!(msg.contains("exceeded max_time"), "got: {msg}");
+  assert!(msg.contains("waiting tasks:"), "got: {msg}");
+  assert!(msg.contains("task 0 (scenario)"), "got: {msg}");
+  assert!(msg.contains("task 1 (spawn)"), "got: {msg}");
+}
+
+#[test]
+fn panic_outside_poll_prints_seed_note_on_stderr() {
+  if let Ok(case) = std::env::var("AGNOSTIC_SIM_E5_PANIC_CASE") {
+    match case.as_str() {
+      "closure" => {
+        Sim::new(Options::new(0x1234)).run(|_world| -> core::future::Pending<()> {
+          panic!("boom in scenario closure");
+        });
+      }
+      "drop" => {
+        Sim::new(Options::new(0x5678)).run(|_| async {
+          struct Boom;
+          impl Drop for Boom {
+            fn drop(&mut self) {
+              panic!("boom in teardown drop");
+            }
+          }
+          let boom = Boom;
+          let h = SimRuntime::spawn(async move {
+            let _keep = boom;
+            core::future::pending::<()>().await
+          });
+          h.detach();
+        });
+      }
+      other => panic!("unexpected case: {other}"),
+    }
+    return;
+  }
+
+  let exe = std::env::current_exe().expect("current test exe");
+  for (case, expected_seed) in [
+    ("closure", "AGNOSTIC_SIM_SEED=0x1234"),
+    ("drop", "AGNOSTIC_SIM_SEED=0x5678"),
+  ] {
+    let out = std::process::Command::new(&exe)
+      .args([
+        "--exact",
+        "panic_outside_poll_prints_seed_note_on_stderr",
+        "--nocapture",
+      ])
+      .env("AGNOSTIC_SIM_E5_PANIC_CASE", case)
+      .output()
+      .expect("spawn child test process");
+    assert!(
+      !out.status.success(),
+      "case {case}: child must fail on panic"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+      stderr.contains(expected_seed),
+      "case {case}: stderr must contain {expected_seed}, got:\n{stderr}"
+    );
+  }
+}
+
+// --- Letter F: SimSleep::reset, Duration::MAX, bounded seeds, nested Sim::run, drop drain ---
+
+#[test]
+fn sleep_reset_rearms_timer_with_saved_waker_without_repoll() {
+  use agnostic_lite::time::AsyncLocalSleep;
+
+  struct ResetWithoutRepoll {
+    sleep: Pin<Box<agnostic_sim::SimSleep>>,
+    phase: u8,
+  }
+
+  impl Future for ResetWithoutRepoll {
+    type Output = Duration;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      match self.phase {
+        0 => {
+          // Arm sleep for 10s, then immediately reset it to +2ms without polling it again.
+          assert!(self.sleep.as_mut().poll(cx).is_pending());
+          let target = SimInstant::now() + Duration::from_millis(2);
+          self.sleep.as_mut().reset(target);
+          self.phase = 1;
+          Poll::Pending
+        }
+        1 => {
+          // Woken directly by the reset timer!
+          assert!(self.sleep.as_mut().poll(cx).is_ready());
+          Poll::Ready(SimInstant::now().elapsed())
+        }
+        _ => unreachable!(),
+      }
+    }
+  }
+
+  let (_, rep) = Sim::new(Options::new(801)).run(|world| async move {
+    let before = world.elapsed();
+    let sleep = Box::pin(SimRuntime::sleep(Duration::from_secs(10)));
+    let _ = ResetWithoutRepoll { sleep, phase: 0 }.await;
+    let took = world.elapsed() - before;
+    assert!(
+      took < Duration::from_secs(1),
+      "reset sleep must fire around 2ms, not 10s (took {took:?})"
+    );
+  });
+  assert!(rep.steps() > 0);
+
+  // Also test resetting to an already-passed deadline without repolling.
+  struct ResetToPast {
+    sleep: Pin<Box<agnostic_sim::SimSleep>>,
+    phase: u8,
+  }
+
+  impl Future for ResetToPast {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+      match self.phase {
+        0 => {
+          assert!(self.sleep.as_mut().poll(cx).is_pending());
+          let past = SimInstant::now() - Duration::from_millis(1);
+          self.sleep.as_mut().reset(past);
+          self.phase = 1;
+          Poll::Pending
+        }
+        1 => {
+          assert!(self.sleep.as_mut().poll(cx).is_ready());
+          Poll::Ready(())
+        }
+        _ => unreachable!(),
+      }
+    }
+  }
+
+  Sim::new(Options::new(802)).run(|_| async {
+    let sleep = Box::pin(SimRuntime::sleep(Duration::from_secs(10)));
+    ResetToPast { sleep, phase: 0 }.await;
+  });
+}
+
+#[test]
+fn duration_max_waits_forever_for_timers_while_instant_add_still_panics() {
+  use agnostic_lite::AfterHandle;
+  use futures_util::future::{Either, select};
+
+  Sim::new(Options::new(810)).run(|_| async {
+    // 1. sleep(Duration::MAX) waits without panicking.
+    let s_max = std::pin::pin!(SimRuntime::sleep(Duration::MAX));
+    let s_short = std::pin::pin!(SimRuntime::sleep(Duration::from_millis(5)));
+    assert!(matches!(select(s_max, s_short).await, Either::Right(_)));
+
+    // 2. timeout(Duration::MAX, ...) completes cleanly.
+    let val = SimRuntime::timeout(Duration::MAX, async {
+      SimRuntime::sleep(Duration::from_millis(2)).await;
+      42u32
+    })
+    .await
+    .expect("Duration::MAX timeout must not expire");
+    assert_eq!(val, 42);
+
+    // 3. delay(Duration::MAX, ...) and delay.reset(Duration::MAX) do not panic.
+    let mut d = std::pin::pin!(SimRuntime::delay(Duration::MAX, async { 7u32 }));
+    assert!(matches!(
+      select(
+        d.as_mut(),
+        std::pin::pin!(SimRuntime::sleep(Duration::from_millis(1)))
+      )
+      .await,
+      Either::Right(_)
+    ));
+    d.as_mut().reset(Duration::MAX);
+    d.abort();
+    assert!(d.await.is_err());
+
+    // 4. interval(Duration::MAX) and interval.reset(Duration::MAX) do not panic.
+    let mut iv = SimRuntime::interval(Duration::MAX);
+    assert!(matches!(
+      select(
+        std::pin::pin!(iv.next()),
+        std::pin::pin!(SimRuntime::sleep(Duration::from_millis(1)))
+      )
+      .await,
+      Either::Right(_)
+    ));
+    iv.reset(Duration::MAX);
+
+    // 5. spawn_after(Duration::MAX, ...) and handle.reset(Duration::MAX) do not panic.
+    let h = SimRuntime::spawn_after(Duration::MAX, async { 9u32 });
+    h.reset(Duration::MAX);
+    assert!(h.cancel().await.is_none());
+
+    // 6. SimInstant + Duration::MAX still panics on overflow.
+    let overflow = catch_unwind(|| {
+      let _ = SimInstant::now() + Duration::MAX;
+    });
+    assert!(overflow.is_err(), "SimInstant + Duration::MAX must panic");
+  });
+}
+
+#[test]
+fn nested_sim_run_panics_and_preserves_outer_run() {
+  Sim::new(Options::new(820)).run(|world| async move {
+    let err = catch_unwind(|| {
+      Sim::new(Options::new(1)).run(|_| async {});
+    })
+    .expect_err("nested Sim::run must panic");
+    let msg = panic_str(err);
+    assert!(msg.contains("cannot be nested"), "got: {msg}");
+
+    // Outer run must still be intact after catching the nested Sim::run panic.
+    let t0 = world.elapsed();
+    SimRuntime::sleep(Duration::from_millis(5)).await;
+    assert!(world.elapsed() >= t0 + Duration::from_millis(5));
+
+    // Sim::run inside a spawn_blocking closure must also panic cleanly.
+    let blocking_err = SimRuntime::spawn_blocking(|| {
+      let err = catch_unwind(|| {
+        Sim::new(Options::new(2)).run(|_| async {});
+      })
+      .expect_err("Sim::run inside spawn_blocking must panic");
+      panic_str(err)
+    })
+    .await
+    .unwrap();
+    assert!(
+      blocking_err.contains("spawn_blocking"),
+      "got: {blocking_err}"
+    );
+  });
+}
+
+#[test]
+fn teardown_drains_tasks_spawned_by_drop_before_leaving_thread() {
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let dropped_outer = dropped.clone();
+
+  Sim::new(Options::new(830)).run(move |_| async move {
+    struct SpawnsOnDrop {
+      remaining: usize,
+      counter: Arc<AtomicUsize>,
+    }
+    impl Drop for SpawnsOnDrop {
+      fn drop(&mut self) {
+        // Must still have a live current run when dropped during teardown!
+        let _ = SimInstant::now();
+        self.counter.fetch_add(1, Ordering::SeqCst);
+        if self.remaining > 0 {
+          let next = SpawnsOnDrop {
+            remaining: self.remaining - 1,
+            counter: self.counter.clone(),
+          };
+          SimRuntime::spawn(async move {
+            let _hold = next;
+            core::future::pending::<()>().await
+          })
+          .detach();
+        }
+      }
+    }
+
+    let trigger = SpawnsOnDrop {
+      remaining: 3,
+      counter: dropped_outer,
+    };
+    SimRuntime::spawn(async move {
+      let _hold = trigger;
+      core::future::pending::<()>().await
+    })
+    .detach();
+  });
+
+  assert_eq!(
+    dropped.load(Ordering::SeqCst),
+    4,
+    "teardown must drain chained tasks spawned in Drop before leaving the thread"
+  );
+}
+
+#[test]
+fn seeds_reaps_threads_incrementally_and_block_on_drives_unboxed_futures() {
+  let ran = Arc::new(AtomicUsize::new(0));
+  let ran_ref = ran.clone();
+  seeds(128, move |seed| {
+    Sim::new(Options::new(seed)).run(|_| async {
+      SimRuntime::sleep(Duration::from_micros(10)).await;
+    });
+    ran_ref.fetch_add(1, Ordering::SeqCst);
+  });
+  assert_eq!(ran.load(Ordering::SeqCst), 128);
+
+  let mut local = 0usize;
+  SimRuntime::block_on(async {
+    SimRuntime::sleep(Duration::from_millis(1)).await;
+    local = 99;
+  });
+  assert_eq!(local, 99);
+}
+
+#[test]
+#[ignore]
+fn one_million_steps_throughput() {
+  let started = std::time::Instant::now();
+  let (_, rep) = Sim::new(Options::new(1_000_000).with_max_steps(2_000_000)).run(|_| async {
+    for _ in 0..1_000_000u64 {
+      SimRuntime::yield_now().await;
+    }
+  });
+  let wall = started.elapsed();
+  let steps_per_sec = (rep.steps() as f64) / wall.as_secs_f64();
+  println!(
+    "agnostic-sim throughput: {} steps in {:?} ({:.0} steps/s)",
+    rep.steps(),
+    wall,
+    steps_per_sec
+  );
+  assert!(rep.steps() >= 1_000_000);
 }
 
 fn panic_str(payload: Box<dyn std::any::Any + Send>) -> String {
