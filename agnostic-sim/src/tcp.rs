@@ -20,8 +20,8 @@ use futures_util::stream::Stream;
 use crate::{
   host::{current_host_id, host_default_ip, host_is_silent, host_unreachable, resolve_bind_addr},
   net::{
-    ConnectOutcome, DEFAULT_BACKLOG, Endpoint, ListenerState, NetEvent, NetState, PendingAccept,
-    TcpSegment, dummy_listener,
+    ConnectOutcome, DEFAULT_BACKLOG, End, Is, Line, ListenerState, NetEvent, NetState,
+    PendingAccept, Piece, StreamState, What, dummy_listener,
   },
   runtime::SimRuntime,
   world::{Due, Note, SCENARIO_HOST, Shared, State, current},
@@ -131,7 +131,11 @@ impl Drop for SimTcpListener {
           st.net.tcp_bind_index.remove(&ln.addr);
         }
         for pending in ln.queue {
-          close_endpoint_locked(st, pending.server_stream_id, true, &mut wakers);
+          if let Some(s) = st.net.tcp_streams.get_mut(&pending.stream_id) {
+            s.ends[1].handles = 0;
+            s.ends[1].linger = Some(Duration::ZERO);
+          }
+          let_go(st, pending.stream_id, 1, LetGo::Drop, &mut wakers);
         }
       }
       wakers
@@ -195,13 +199,14 @@ fn poll_accept_id(
       );
     };
     if let Some(pending) = ln.queue.pop_front() {
-      st.digest.feed(b'a', pending.server_stream_id);
-      st.note(Note::NetAccept(pending.server_stream_id));
+      st.digest.feed(b'a', pending.stream_id);
+      st.note(Note::NetAccept(pending.stream_id));
       st.trace("tcp_accept");
       return (
         Poll::Ready(Ok((
           SimTcpStream {
-            id: pending.server_stream_id,
+            stream: pending.stream_id,
+            side: 1,
             shared: shared.clone(),
             closed_handle: false,
           },
@@ -365,7 +370,8 @@ impl ReuniteError<SimTcpStream> for SimReuniteError {
 /// Simulated TCP stream implementing [`agnostic_net::TcpStream`], both `futures_util::io` and
 /// `tokio::io` async read/write traits.
 pub struct SimTcpStream {
-  id: u64,
+  stream: u64,
+  side: usize,
   shared: Arc<Shared>,
   closed_handle: bool,
 }
@@ -373,7 +379,8 @@ pub struct SimTcpStream {
 impl fmt::Debug for SimTcpStream {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("SimTcpStream")
-      .field("id", &self.id)
+      .field("stream", &self.stream)
+      .field("side", &self.side)
       .finish_non_exhaustive()
   }
 }
@@ -396,7 +403,7 @@ impl Drop for SimTcpStream {
     }
     let wakers = self.shared.with(|st| {
       let mut wakers = Vec::new();
-      release_endpoint_ref_locked(st, self.id, true, true, &mut wakers);
+      release_handle_locked(st, self.stream, self.side, &mut wakers);
       wakers
     });
     wake_all(wakers);
@@ -405,7 +412,8 @@ impl Drop for SimTcpStream {
 
 /// Owned read half of a [`SimTcpStream`].
 pub struct SimOwnedReadHalf {
-  id: u64,
+  stream: u64,
+  side: usize,
   shared: Arc<Shared>,
   reunited: bool,
 }
@@ -413,7 +421,8 @@ pub struct SimOwnedReadHalf {
 impl fmt::Debug for SimOwnedReadHalf {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("SimOwnedReadHalf")
-      .field("id", &self.id)
+      .field("stream", &self.stream)
+      .field("side", &self.side)
       .finish_non_exhaustive()
   }
 }
@@ -423,9 +432,10 @@ impl Drop for SimOwnedReadHalf {
     if self.reunited {
       return;
     }
+    // Dropping the read half alone does nothing while the write half stays alive.
     let wakers = self.shared.with(|st| {
       let mut wakers = Vec::new();
-      release_endpoint_ref_locked(st, self.id, true, false, &mut wakers);
+      release_handle_locked(st, self.stream, self.side, &mut wakers);
       wakers
     });
     wake_all(wakers);
@@ -434,7 +444,8 @@ impl Drop for SimOwnedReadHalf {
 
 /// Owned write half of a [`SimTcpStream`].
 pub struct SimOwnedWriteHalf {
-  id: u64,
+  stream: u64,
+  side: usize,
   shared: Arc<Shared>,
   reunited: bool,
   forgotten: bool,
@@ -443,7 +454,8 @@ pub struct SimOwnedWriteHalf {
 impl fmt::Debug for SimOwnedWriteHalf {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("SimOwnedWriteHalf")
-      .field("id", &self.id)
+      .field("stream", &self.stream)
+      .field("side", &self.side)
       .finish_non_exhaustive()
   }
 }
@@ -455,13 +467,10 @@ impl Drop for SimOwnedWriteHalf {
     }
     let wakers = self.shared.with(|st| {
       let mut wakers = Vec::new();
-      if self.forgotten {
-        // `forget()` does not shut down the write half; it only releases our ref.
-        release_endpoint_ref_locked(st, self.id, false, false, &mut wakers);
-      } else {
-        shutdown_locked(st, self.id, Shutdown::Write, &mut wakers);
-        release_endpoint_ref_locked(st, self.id, false, false, &mut wakers);
+      if !self.forgotten {
+        shutdown_locked(st, self.stream, self.side, Shutdown::Write, &mut wakers);
       }
+      release_handle_locked(st, self.stream, self.side, &mut wakers);
       wakers
     });
     wake_all(wakers);
@@ -474,13 +483,13 @@ impl futures_util::AsyncRead for SimTcpStream {
     cx: &mut Context<'_>,
     buf: &mut [u8],
   ) -> Poll<io::Result<usize>> {
-    poll_read_id(&self.shared, self.id, cx, buf, false)
+    poll_read_id(&self.shared, self.stream, self.side, cx, buf, false)
   }
 }
 
 impl futures_util::AsyncWrite for SimTcpStream {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-    poll_write_id(&self.shared, self.id, cx, buf)
+    poll_write_id(&self.shared, self.stream, self.side, cx, buf)
   }
 
   fn poll_write_vectored(
@@ -488,7 +497,7 @@ impl futures_util::AsyncWrite for SimTcpStream {
     cx: &mut Context<'_>,
     bufs: &[io::IoSlice<'_>],
   ) -> Poll<io::Result<usize>> {
-    poll_write_vectored_id(&self.shared, self.id, cx, bufs)
+    poll_write_vectored_id(&self.shared, self.stream, self.side, cx, bufs)
   }
 
   fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -498,7 +507,7 @@ impl futures_util::AsyncWrite for SimTcpStream {
   fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let wakers = self.shared.with(|st| {
       let mut wakers = Vec::new();
-      shutdown_locked(st, self.id, Shutdown::Write, &mut wakers);
+      shutdown_locked(st, self.stream, self.side, Shutdown::Write, &mut wakers);
       wakers
     });
     wake_all(wakers);
@@ -513,7 +522,7 @@ impl ::tokio::io::AsyncRead for SimTcpStream {
     buf: &mut ::tokio::io::ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
     let unfilled = buf.initialize_unfilled();
-    match poll_read_id(&self.shared, self.id, cx, unfilled, false) {
+    match poll_read_id(&self.shared, self.stream, self.side, cx, unfilled, false) {
       Poll::Ready(Ok(n)) => {
         buf.advance(n);
         Poll::Ready(Ok(()))
@@ -526,7 +535,7 @@ impl ::tokio::io::AsyncRead for SimTcpStream {
 
 impl ::tokio::io::AsyncWrite for SimTcpStream {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-    poll_write_id(&self.shared, self.id, cx, buf)
+    poll_write_id(&self.shared, self.stream, self.side, cx, buf)
   }
 
   fn poll_write_vectored(
@@ -534,7 +543,7 @@ impl ::tokio::io::AsyncWrite for SimTcpStream {
     cx: &mut Context<'_>,
     bufs: &[io::IoSlice<'_>],
   ) -> Poll<io::Result<usize>> {
-    poll_write_vectored_id(&self.shared, self.id, cx, bufs)
+    poll_write_vectored_id(&self.shared, self.stream, self.side, cx, bufs)
   }
 
   fn is_write_vectored(&self) -> bool {
@@ -548,7 +557,7 @@ impl ::tokio::io::AsyncWrite for SimTcpStream {
   fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let wakers = self.shared.with(|st| {
       let mut wakers = Vec::new();
-      shutdown_locked(st, self.id, Shutdown::Write, &mut wakers);
+      shutdown_locked(st, self.stream, self.side, Shutdown::Write, &mut wakers);
       wakers
     });
     wake_all(wakers);
@@ -562,7 +571,7 @@ impl futures_util::AsyncRead for SimOwnedReadHalf {
     cx: &mut Context<'_>,
     buf: &mut [u8],
   ) -> Poll<io::Result<usize>> {
-    poll_read_id(&self.shared, self.id, cx, buf, false)
+    poll_read_id(&self.shared, self.stream, self.side, cx, buf, false)
   }
 }
 
@@ -573,7 +582,7 @@ impl ::tokio::io::AsyncRead for SimOwnedReadHalf {
     buf: &mut ::tokio::io::ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
     let unfilled = buf.initialize_unfilled();
-    match poll_read_id(&self.shared, self.id, cx, unfilled, false) {
+    match poll_read_id(&self.shared, self.stream, self.side, cx, unfilled, false) {
       Poll::Ready(Ok(n)) => {
         buf.advance(n);
         Poll::Ready(Ok(()))
@@ -586,7 +595,7 @@ impl ::tokio::io::AsyncRead for SimOwnedReadHalf {
 
 impl futures_util::AsyncWrite for SimOwnedWriteHalf {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-    poll_write_id(&self.shared, self.id, cx, buf)
+    poll_write_id(&self.shared, self.stream, self.side, cx, buf)
   }
 
   fn poll_write_vectored(
@@ -594,7 +603,7 @@ impl futures_util::AsyncWrite for SimOwnedWriteHalf {
     cx: &mut Context<'_>,
     bufs: &[io::IoSlice<'_>],
   ) -> Poll<io::Result<usize>> {
-    poll_write_vectored_id(&self.shared, self.id, cx, bufs)
+    poll_write_vectored_id(&self.shared, self.stream, self.side, cx, bufs)
   }
 
   fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -604,7 +613,7 @@ impl futures_util::AsyncWrite for SimOwnedWriteHalf {
   fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let wakers = self.shared.with(|st| {
       let mut wakers = Vec::new();
-      shutdown_locked(st, self.id, Shutdown::Write, &mut wakers);
+      shutdown_locked(st, self.stream, self.side, Shutdown::Write, &mut wakers);
       wakers
     });
     wake_all(wakers);
@@ -614,7 +623,7 @@ impl futures_util::AsyncWrite for SimOwnedWriteHalf {
 
 impl ::tokio::io::AsyncWrite for SimOwnedWriteHalf {
   fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-    poll_write_id(&self.shared, self.id, cx, buf)
+    poll_write_id(&self.shared, self.stream, self.side, cx, buf)
   }
 
   fn poll_write_vectored(
@@ -622,7 +631,7 @@ impl ::tokio::io::AsyncWrite for SimOwnedWriteHalf {
     cx: &mut Context<'_>,
     bufs: &[io::IoSlice<'_>],
   ) -> Poll<io::Result<usize>> {
-    poll_write_vectored_id(&self.shared, self.id, cx, bufs)
+    poll_write_vectored_id(&self.shared, self.stream, self.side, cx, bufs)
   }
 
   fn is_write_vectored(&self) -> bool {
@@ -636,7 +645,7 @@ impl ::tokio::io::AsyncWrite for SimOwnedWriteHalf {
   fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let wakers = self.shared.with(|st| {
       let mut wakers = Vec::new();
-      shutdown_locked(st, self.id, Shutdown::Write, &mut wakers);
+      shutdown_locked(st, self.stream, self.side, Shutdown::Write, &mut wakers);
       wakers
     });
     wake_all(wakers);
@@ -648,15 +657,15 @@ impl OwnedReadHalf for SimOwnedReadHalf {
   type Runtime = SimRuntime;
 
   fn local_addr(&self) -> io::Result<SocketAddr> {
-    endpoint_local_addr(&self.shared, self.id)
+    end_local_addr(&self.shared, self.stream, self.side)
   }
 
   fn peer_addr(&self) -> io::Result<SocketAddr> {
-    endpoint_peer_addr(&self.shared, self.id)
+    end_peer_addr(&self.shared, self.stream, self.side)
   }
 
   async fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| poll_read_id(&self.shared, self.id, cx, buf, true)).await
+    poll_fn(|cx| poll_read_id(&self.shared, self.stream, self.side, cx, buf, true)).await
   }
 }
 
@@ -672,11 +681,11 @@ impl OwnedWriteHalf for SimOwnedWriteHalf {
   }
 
   fn local_addr(&self) -> io::Result<SocketAddr> {
-    endpoint_local_addr(&self.shared, self.id)
+    end_local_addr(&self.shared, self.stream, self.side)
   }
 
   fn peer_addr(&self) -> io::Result<SocketAddr> {
-    endpoint_peer_addr(&self.shared, self.id)
+    end_peer_addr(&self.shared, self.stream, self.side)
   }
 }
 
@@ -712,59 +721,43 @@ impl TcpStream for SimTcpStream {
   }
 
   async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-    poll_fn(|cx| poll_read_id(&self.shared, self.id, cx, buf, true)).await
+    poll_fn(|cx| poll_read_id(&self.shared, self.stream, self.side, cx, buf, true)).await
   }
 
   fn local_addr(&self) -> io::Result<SocketAddr> {
-    endpoint_local_addr(&self.shared, self.id)
+    end_local_addr(&self.shared, self.stream, self.side)
   }
 
   fn peer_addr(&self) -> io::Result<SocketAddr> {
-    endpoint_peer_addr(&self.shared, self.id)
+    end_peer_addr(&self.shared, self.stream, self.side)
   }
 
   fn set_ttl(&self, ttl: u32) -> io::Result<()> {
     self.shared.with(|st| {
-      let ep = st
-        .net
-        .tcp_endpoints
-        .get_mut(&self.id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))?;
-      ep.ttl = ttl;
+      let end = live_end_mut(st, self.stream, self.side)?;
+      end.ttl = ttl;
       Ok(())
     })
   }
 
   fn ttl(&self) -> io::Result<u32> {
-    self.shared.with(|st| {
-      st.net
-        .tcp_endpoints
-        .get(&self.id)
-        .map(|ep| ep.ttl)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
-    })
+    self
+      .shared
+      .with(|st| Ok(live_end(st, self.stream, self.side)?.ttl))
   }
 
   fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
     self.shared.with(|st| {
-      let ep = st
-        .net
-        .tcp_endpoints
-        .get_mut(&self.id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))?;
-      ep.nodelay = nodelay;
+      let end = live_end_mut(st, self.stream, self.side)?;
+      end.nodelay = nodelay;
       Ok(())
     })
   }
 
   fn nodelay(&self) -> io::Result<bool> {
-    self.shared.with(|st| {
-      st.net
-        .tcp_endpoints
-        .get(&self.id)
-        .map(|ep| ep.nodelay)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
-    })
+    self
+      .shared
+      .with(|st| Ok(live_end(st, self.stream, self.side)?.nodelay))
   }
 
   fn is_write_vectored(&self) -> bool {
@@ -774,18 +767,20 @@ impl TcpStream for SimTcpStream {
   fn into_split(mut self) -> (Self::OwnedReadHalf, Self::OwnedWriteHalf) {
     self.closed_handle = true;
     self.shared.with(|st| {
-      if let Some(ep) = st.net.tcp_endpoints.get_mut(&self.id) {
-        ep.refs += 1;
+      if let Some(s) = st.net.tcp_streams.get_mut(&self.stream) {
+        s.ends[self.side].handles += 1;
       }
     });
     (
       SimOwnedReadHalf {
-        id: self.id,
+        stream: self.stream,
+        side: self.side,
         shared: self.shared.clone(),
         reunited: false,
       },
       SimOwnedWriteHalf {
-        id: self.id,
+        stream: self.stream,
+        side: self.side,
         shared: self.shared.clone(),
         reunited: false,
         forgotten: false,
@@ -796,11 +791,9 @@ impl TcpStream for SimTcpStream {
   fn shutdown(&self, how: Shutdown) -> io::Result<()> {
     let wakers = self.shared.with(|st| {
       let mut wakers = Vec::new();
-      if !st.net.tcp_endpoints.contains_key(&self.id) {
-        return Err(io::Error::new(io::ErrorKind::NotConnected, "stream closed"));
-      }
-      shutdown_locked(st, self.id, how, &mut wakers);
-      Ok(wakers)
+      let _ = live_end(st, self.stream, self.side)?;
+      shutdown_locked(st, self.stream, self.side, how, &mut wakers);
+      Ok::<_, io::Error>(wakers)
     })?;
     wake_all(wakers);
     Ok(())
@@ -808,15 +801,11 @@ impl TcpStream for SimTcpStream {
 
   fn try_clone(&self) -> io::Result<Self> {
     self.shared.with(|st| {
-      let ep = st
-        .net
-        .tcp_endpoints
-        .get_mut(&self.id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))?;
-      ep.refs += 1;
-      ep.read_refs += 1;
+      let end = live_end_mut(st, self.stream, self.side)?;
+      end.handles += 1;
       Ok(Self {
-        id: self.id,
+        stream: self.stream,
+        side: self.side,
         shared: self.shared.clone(),
         closed_handle: false,
       })
@@ -824,33 +813,21 @@ impl TcpStream for SimTcpStream {
   }
 
   fn only_v6(&self) -> io::Result<bool> {
-    self.shared.with(|st| {
-      st.net
-        .tcp_endpoints
-        .get(&self.id)
-        .map(|ep| ep.only_v6)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
-    })
+    self
+      .shared
+      .with(|st| Ok(live_end(st, self.stream, self.side)?.only_v6))
   }
 
   fn linger(&self) -> io::Result<Option<Duration>> {
-    self.shared.with(|st| {
-      st.net
-        .tcp_endpoints
-        .get(&self.id)
-        .map(|ep| ep.linger)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
-    })
+    self
+      .shared
+      .with(|st| Ok(live_end(st, self.stream, self.side)?.linger))
   }
 
   fn set_linger(&self, duration: Option<Duration>) -> io::Result<()> {
     self.shared.with(|st| {
-      let ep = st
-        .net
-        .tcp_endpoints
-        .get_mut(&self.id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))?;
-      ep.linger = duration;
+      let end = live_end_mut(st, self.stream, self.side)?;
+      end.linger = duration;
       Ok(())
     })
   }
@@ -859,43 +836,62 @@ impl TcpStream for SimTcpStream {
     mut read: Self::OwnedReadHalf,
     mut write: Self::OwnedWriteHalf,
   ) -> Result<Self, Self::ReuniteError> {
-    if read.id != write.id || !Arc::ptr_eq(&read.shared, &write.shared) {
+    if read.stream != write.stream
+      || read.side != write.side
+      || !Arc::ptr_eq(&read.shared, &write.shared)
+    {
       return Err(SimReuniteError { read, write });
     }
-    let id = read.id;
+    let stream = read.stream;
+    let side = read.side;
     let shared = read.shared.clone();
     read.reunited = true;
     write.reunited = true;
     shared.with(|st| {
-      if let Some(ep) = st.net.tcp_endpoints.get_mut(&id) {
-        ep.refs = ep.refs.saturating_sub(1);
+      if let Some(s) = st.net.tcp_streams.get_mut(&stream) {
+        s.ends[side].handles = s.ends[side].handles.saturating_sub(1);
       }
     });
     Ok(Self {
-      id,
+      stream,
+      side,
       shared,
       closed_handle: false,
     })
   }
 }
 
-fn endpoint_local_addr(shared: &Shared, id: u64) -> io::Result<SocketAddr> {
-  shared.with(|st| {
-    st.net
-      .tcp_endpoints
-      .get(&id)
-      .map(|ep| ep.local_addr)
-      .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
-  })
+fn live_end(st: &State, stream: u64, side: usize) -> io::Result<&End> {
+  st.net
+    .tcp_streams
+    .get(&stream)
+    .map(|s| &s.ends[side])
+    .filter(|e| !matches!(e.is, Is::Gone | Is::Forgotten))
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
 }
 
-fn endpoint_peer_addr(shared: &Shared, id: u64) -> io::Result<SocketAddr> {
+fn live_end_mut(st: &mut State, stream: u64, side: usize) -> io::Result<&mut End> {
+  st.net
+    .tcp_streams
+    .get_mut(&stream)
+    .map(|s| &mut s.ends[side])
+    .filter(|e| !matches!(e.is, Is::Gone | Is::Forgotten))
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
+}
+
+fn end_local_addr(shared: &Shared, stream: u64, side: usize) -> io::Result<SocketAddr> {
+  shared.with(|st| Ok(live_end(st, stream, side)?.address))
+}
+
+fn end_peer_addr(shared: &Shared, stream: u64, side: usize) -> io::Result<SocketAddr> {
   shared.with(|st| {
-    st.net
-      .tcp_endpoints
-      .get(&id)
-      .map(|ep| ep.peer_addr)
-      .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))
+    let s = st
+      .net
+      .tcp_streams
+      .get(&stream)
+      .filter(|s| !matches!(s.ends[side].is, Is::Gone | Is::Forgotten))
+      .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))?;
+    Ok(s.ends[1 - side].address)
   })
 }
 
