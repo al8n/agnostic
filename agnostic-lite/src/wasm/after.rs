@@ -1,6 +1,6 @@
 use crate::{
   AfterHandleError, AsyncAfterSpawner,
-  after::{AfterCore, SlotHandle, new_slot},
+  after::{AfterCore, SlotHandle, SlotPair, new_slot},
   spawner::AfterHandle,
 };
 
@@ -63,7 +63,8 @@ where
   F::Output: Send + 'static,
   F: Future + Send + 'static,
 {
-  let (core, task) = new_slot::<_, WasmSleep, _, JoinError>(start, deadline, future, Instant::now);
+  let SlotPair { core, task } =
+    new_slot::<_, WasmSleep, _, JoinError>(start, deadline, future, Instant::now);
   wasm::spawn_local(task);
   WasmAfterHandle { core }
 }

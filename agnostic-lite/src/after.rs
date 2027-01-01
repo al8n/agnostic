@@ -442,11 +442,14 @@ where
 }
 
 #[cfg(any(feature = "smol", feature = "wasm", test))]
-pub(crate) type SlotAfterCore<S, O, E> =
-  AfterCore<<S as crate::time::AsyncLocalSleep>::Instant, SlotHandle<O, E>>;
-
-#[cfg(any(feature = "smol", feature = "wasm", test))]
-pub(crate) type SlotAfterTask<F, S, Now> = SlotTask<AfterTask<F, S, Now>, <F as Future>::Output>;
+pub(crate) struct SlotPair<F, S, Now, E>
+where
+  F: Future,
+  S: AsyncLocalSleepExt,
+{
+  pub(crate) core: AfterCore<S::Instant, SlotHandle<F::Output, E>>,
+  pub(crate) task: SlotTask<AfterTask<F, S, Now>, F::Output>,
+}
 
 #[cfg(any(feature = "smol", feature = "wasm", test))]
 pub(crate) fn new_slot<F, S, Now, E>(
@@ -454,7 +457,7 @@ pub(crate) fn new_slot<F, S, Now, E>(
   deadline: Option<S::Instant>,
   future: F,
   now: Now,
-) -> (SlotAfterCore<S, F::Output, E>, SlotAfterTask<F, S, Now>)
+) -> SlotPair<F, S, Now, E>
 where
   F: Future,
   S: AsyncLocalSleepExt,
@@ -478,7 +481,10 @@ where
       delivered: false,
     },
   };
-  (AfterCore::new(control, handle), slot_task)
+  SlotPair {
+    core: AfterCore::new(control, handle),
+    task: slot_task,
+  }
 }
 
 #[cfg(test)]
@@ -691,7 +697,7 @@ mod tests {
     };
 
     let start = fake_now();
-    let (handle, task) = new_slot::<_, FakeSleep, _, ()>(
+    let SlotPair { core: handle, task } = new_slot::<_, FakeSleep, _, ()>(
       start,
       start.checked_add(Duration::from_secs(1)),
       fut,
@@ -789,7 +795,7 @@ mod tests {
     // 1. Reset + detach preserves new deadline.
     let started = Arc::new(AtomicBool::new(false));
     let start = fake_now();
-    let (handle, task) = new_slot::<_, FakeSleep, _, ()>(
+    let SlotPair { core: handle, task } = new_slot::<_, FakeSleep, _, ()>(
       start,
       start.checked_add(Duration::from_secs(1)),
       ControlledFut {
@@ -818,7 +824,10 @@ mod tests {
     set_fake_now(Duration::ZERO);
     let started2 = Arc::new(AtomicBool::new(false));
     let start2 = fake_now();
-    let (handle2, task2) = new_slot::<_, FakeSleep, _, ()>(
+    let SlotPair {
+      core: handle2,
+      task: task2,
+    } = new_slot::<_, FakeSleep, _, ()>(
       start2,
       start2.checked_add(Duration::from_secs(1)),
       ControlledFut {
@@ -850,7 +859,10 @@ mod tests {
     let ready3 = Arc::new(AtomicBool::new(false));
     let dropped3 = Arc::new(AtomicBool::new(false));
     let start3 = fake_now();
-    let (handle3, task3) = new_slot::<_, FakeSleep, _, ()>(
+    let SlotPair {
+      core: handle3,
+      task: task3,
+    } = new_slot::<_, FakeSleep, _, ()>(
       start3,
       Some(start3),
       ControlledFut {
@@ -938,7 +950,7 @@ mod tests {
       let dropped = Arc::new(AtomicBool::new(false));
       let start = fake_now();
 
-      let (handle, task) = new_slot::<_, FakeSleep, _, ()>(
+      let SlotPair { core: handle, task } = new_slot::<_, FakeSleep, _, ()>(
         start,
         start.checked_add(init_dur),
         ControlledFut {
@@ -954,6 +966,7 @@ mod tests {
       let mut handle = Some(handle);
       type CancelFut = Pin<Box<dyn Future<Output = Option<Result<u32, AfterHandleError<()>>>>>>;
       let mut cancel_fut: Option<CancelFut> = None;
+      let mut cancel_outcome: Option<Option<u32>> = None;
       let mut task = std::pin::pin!(task);
       let mut task_done = false;
       let w = CountWaker::new();
@@ -991,8 +1004,14 @@ mod tests {
             // Cancel (consumes handle).
             if let Some(h) = handle.take() {
               let mut cf = Box::pin(h.cancel());
-              let _ = cf.as_mut().poll(&mut cx);
-              cancel_fut = Some(cf);
+              match cf.as_mut().poll(&mut cx) {
+                Poll::Ready(Some(Ok(v))) => cancel_outcome = Some(Some(v)),
+                Poll::Ready(None) => cancel_outcome = Some(None),
+                Poll::Ready(other) => {
+                  panic!("seed {seed}: unexpected immediate cancel outcome {other:?}")
+                }
+                Poll::Pending => cancel_fut = Some(cf),
+              }
               model.stop();
             }
           }
@@ -1051,7 +1070,9 @@ mod tests {
         model.poll(fake_now().0);
       }
       if task_done {
-        if let Some(cf) = cancel_fut.as_mut() {
+        if let Some(got) = cancel_outcome {
+          assert_eq!(Some(got), model.outcome, "seed {seed}: cancel outcome");
+        } else if let Some(cf) = cancel_fut.as_mut() {
           let got = match cf.as_mut().poll(&mut cx) {
             Poll::Ready(Some(Ok(v))) => Some(v),
             Poll::Ready(None) => None,

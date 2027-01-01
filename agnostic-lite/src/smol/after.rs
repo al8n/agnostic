@@ -7,7 +7,7 @@ use ::smol::sync::oneshot::Canceled as JoinError;
 
 use crate::{
   AfterHandleError, AsyncAfterSpawner,
-  after::{AfterCore, SlotHandle, new_slot},
+  after::{AfterCore, SlotHandle, SlotPair, new_slot},
   spawner::AfterHandle,
 };
 
@@ -70,7 +70,8 @@ where
   F::Output: Send + 'static,
   F: Future + Send + 'static,
 {
-  let (core, task) = new_slot::<_, AsyncIoSleep, _, JoinError>(start, deadline, future, Instant::now);
+  let SlotPair { core, task } =
+    new_slot::<_, AsyncIoSleep, _, JoinError>(start, deadline, future, Instant::now);
   SmolRuntime::spawn_detach(task);
   SmolAfterHandle { core }
 }
