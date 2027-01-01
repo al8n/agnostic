@@ -776,3 +776,36 @@ pub(crate) fn udp_sender_hash(from: SocketAddr) -> u64 {
   }
   h
 }
+
+#[cfg(test)]
+mod tests {
+  use super::udp_sender_hash;
+  use std::net::SocketAddr;
+
+  #[test]
+  fn udp_sender_hash_and_member_table_are_width_independent() {
+    let table: &[(&str, u64, usize, usize)] = &[
+      ("10.0.0.1:4000", 0x6afb_b2f7_6e59_4311, 0, 0),
+      ("10.0.0.2:4000", 0x8937_8df7_80ad_0cf0, 2, 3),
+      ("127.0.0.1:4000", 0x8991_7785_6fc5_81c8, 1, 1),
+      ("127.0.0.1:4001", 0x898e_1785_6fc2_a8d1, 1, 2),
+      ("[fd00::1]:4000", 0xee8f_0abb_fad2_d0fa, 2, 1),
+      ("[::1]:4000", 0x6d1f_3db1_c100_affb, 1, 2),
+    ];
+    for &(addr_str, expected_hash, expected_of_3, expected_of_5) in table {
+      let addr: SocketAddr = addr_str.parse().unwrap();
+      let h = udp_sender_hash(addr);
+      assert_eq!(h, expected_hash, "hash mismatch for {addr_str}");
+      assert_eq!(
+        (h % 3) as usize,
+        expected_of_3,
+        "member of 3 mismatch for {addr_str}"
+      );
+      assert_eq!(
+        (h % 5) as usize,
+        expected_of_5,
+        "member of 5 mismatch for {addr_str}"
+      );
+    }
+  }
+}

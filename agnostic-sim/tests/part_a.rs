@@ -20,7 +20,7 @@ use agnostic_lite::{
   time::{AsyncDelay, AsyncInterval, Instant},
   tokio::TokioRuntime,
 };
-use agnostic_sim::{Options, Sim, SimInstant, SimRuntime, same, seeds};
+use agnostic_sim::{Fault, Options, Sim, SimInstant, SimRuntime, same, seeds};
 use futures_util::StreamExt;
 
 // --- 1. agnostic_lite::tests over SimRuntime ---
@@ -252,7 +252,7 @@ fn fill_random_is_isolated_from_dice_and_respects_no_chance() {
   });
 
   assert_eq!(bytes_a, bytes_b);
-  assert_eq!(rep_b.faults().get("fill_random refused"), Some(&1));
+  assert_eq!(rep_b.faults().get(&Fault::FillRandomRefused), Some(&1));
 }
 
 #[test]
@@ -681,6 +681,115 @@ fn stale_wake_of_completed_task_does_not_consume_a_step() {
     assert_eq!(
       delta, 20,
       "seed {seed}: stale self-wakes of completed tasks must not cost phantom steps"
+    );
+  }
+}
+
+#[test]
+fn dropping_completed_handles_does_not_count_cancelled_faults() {
+  for seed in 0..16u64 {
+    let (_, report) = Sim::new(Options::new(seed)).run(|_| async {
+      let h1 = SimRuntime::spawn(async { 1usize });
+      let h2 = SimRuntime::spawn_local(async { 2usize });
+      let h3 = SimRuntime::spawn_blocking(|| 3usize);
+      // Wait well past completion (even with 1s slow closure spike) before dropping handles.
+      SimRuntime::sleep(Duration::from_secs(5)).await;
+      drop(h1);
+      drop(h2);
+      drop(h3);
+    });
+    assert!(
+      !report
+        .faults()
+        .contains_key(&Fault::DroppedHandleCancelledTask),
+      "seed {seed}: finished spawn handle drop must not count as cancelled"
+    );
+    assert!(
+      !report
+        .faults()
+        .contains_key(&Fault::DroppedLocalHandleCancelledTask),
+      "seed {seed}: finished local handle drop must not count as cancelled"
+    );
+    assert!(
+      !report
+        .faults()
+        .contains_key(&Fault::DroppedBlockingHandleCancelledClosure),
+      "seed {seed}: finished blocking handle drop must not count as cancelled"
+    );
+  }
+}
+
+#[test]
+fn exceeded_max_time_names_waiting_tasks() {
+  let err = catch_unwind(|| {
+    Sim::new(Options::new(701).with_max_time(Duration::from_secs(5))).run(|_| async {
+      let h = SimRuntime::spawn(async {
+        SimRuntime::sleep(Duration::from_secs(100)).await;
+      });
+      SimRuntime::sleep(Duration::from_secs(100)).await;
+      h.await.unwrap();
+    });
+  })
+  .expect_err("sleeping past max_time must fail");
+  let msg = panic_str(err);
+  assert!(msg.contains("exceeded max_time"), "got: {msg}");
+  assert!(msg.contains("waiting tasks:"), "got: {msg}");
+  assert!(msg.contains("task 0 (scenario)"), "got: {msg}");
+  assert!(msg.contains("task 1 (spawn)"), "got: {msg}");
+}
+
+#[test]
+fn panic_outside_poll_prints_seed_note_on_stderr() {
+  if let Ok(case) = std::env::var("AGNOSTIC_SIM_E5_PANIC_CASE") {
+    match case.as_str() {
+      "closure" => {
+        Sim::new(Options::new(0x1234)).run(|_world| -> core::future::Pending<()> {
+          panic!("boom in scenario closure");
+        });
+      }
+      "drop" => {
+        Sim::new(Options::new(0x5678)).run(|_| async {
+          struct Boom;
+          impl Drop for Boom {
+            fn drop(&mut self) {
+              panic!("boom in teardown drop");
+            }
+          }
+          let boom = Boom;
+          let h = SimRuntime::spawn(async move {
+            let _keep = boom;
+            core::future::pending::<()>().await
+          });
+          h.detach();
+        });
+      }
+      other => panic!("unexpected case: {other}"),
+    }
+    return;
+  }
+
+  let exe = std::env::current_exe().expect("current test exe");
+  for (case, expected_seed) in [
+    ("closure", "AGNOSTIC_SIM_SEED=0x1234"),
+    ("drop", "AGNOSTIC_SIM_SEED=0x5678"),
+  ] {
+    let out = std::process::Command::new(&exe)
+      .args([
+        "--exact",
+        "panic_outside_poll_prints_seed_note_on_stderr",
+        "--nocapture",
+      ])
+      .env("AGNOSTIC_SIM_E5_PANIC_CASE", case)
+      .output()
+      .expect("spawn child test process");
+    assert!(
+      !out.status.success(),
+      "case {case}: child must fail on panic"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+      stderr.contains(expected_seed),
+      "case {case}: stderr must contain {expected_seed}, got:\n{stderr}"
     );
   }
 }
