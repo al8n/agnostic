@@ -49,6 +49,109 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
   }
 }
 
+/// Simulated faults and notable scheduling or network events recorded in
+/// [`Report::faults`](crate::Report::faults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Fault {
+  /// A dropped [`SimJoinHandle`](crate::SimJoinHandle) cancelled its live task.
+  DroppedHandleCancelledTask,
+  /// A dropped [`SimLocalJoinHandle`](crate::SimLocalJoinHandle) cancelled its live task.
+  DroppedLocalHandleCancelledTask,
+  /// A dropped [`SimBlockingHandle`](crate::SimBlockingHandle) cancelled a queued closure before it began.
+  DroppedBlockingHandleCancelledClosure,
+  /// [`SimRuntime::fill_random`](crate::SimRuntime) returned a simulated OS error.
+  FillRandomRefused,
+  /// A simulated DNS lookup experienced a 5-second slow spike.
+  LookupTookFiveSeconds,
+  /// A `spawn_blocking` closure experienced a 1-second slow spike.
+  ClosureTookOneSecond,
+  /// A host was killed via [`Host::kill`](crate::Host::kill).
+  HostKilled,
+  /// A host lost power via [`Host::cut_power`](crate::Host::cut_power).
+  HostPowerCut,
+  /// A host was started via [`Host::start`](crate::Host::start).
+  HostStarted,
+  /// A host was held via [`Host::hold`](crate::Host::hold).
+  HostHeld,
+  /// A host was rebound to new IP addresses via [`Host::rebind`](crate::Host::rebind).
+  HostRebound,
+  /// A TCP read returned `Poll::Pending` due to [`Plan::with_cuts`](crate::Plan::with_cuts).
+  TcpReadCutPending,
+  /// A TCP read returned fewer octets than were immediately available due to cuts.
+  TcpShortRead,
+  /// A TCP write returned `Poll::Pending` due to [`Plan::with_cuts`](crate::Plan::with_cuts).
+  TcpWriteCutPending,
+  /// A TCP write accepted fewer octets than buffer and window allowed due to cuts.
+  TcpShortWrite,
+  /// A TCP segment suffered simulated loss and exponential retransmission backoff.
+  TcpSegmentRetransmitted,
+  /// A spurious reset was sent on a live TCP stream due to [`Plan::with_resets`](crate::Plan::with_resets).
+  TcpLinkReset,
+  /// A TCP stream's write side timed out after remaining cut for too long.
+  TcpWriteTimedOut,
+  /// Dropping or killing a TCP end with unread octets or `linger(0)` sent a reset.
+  TcpDropSentReset,
+  /// A TCP `connect` attempt timed out because the link was cut, host dark/absent, or backlog full.
+  TcpConnectTimedOut,
+  /// A TCP `connect` attempt was refused because no listener was bound on the target port.
+  TcpConnectRefused,
+  /// A TCP `connect` attempt retried after finding the listener backlog full.
+  TcpConnectBacklogRetry,
+  /// A link stall delayed a TCP segment or UDP datagram.
+  LinkStalled,
+  /// A UDP datagram was dropped because the link plan was down.
+  UdpDroppedLinkDown,
+  /// A UDP datagram was dropped because its payload exceeded the link MTU.
+  UdpDroppedMtu,
+  /// A UDP datagram was dropped by [`Plan::with_loss`](crate::Plan::with_loss).
+  UdpLost,
+  /// A UDP datagram was duplicated by [`Plan::with_copies`](crate::Plan::with_copies).
+  UdpDuplicated,
+  /// A UDP datagram had a bit flipped by [`Plan::with_flipped_bits`](crate::Plan::with_flipped_bits).
+  UdpBitFlipped,
+  /// An ECT-capable UDP datagram was marked CE by [`Plan::with_ecn_marks`](crate::Plan::with_ecn_marks).
+  UdpEcnMarked,
+  /// A UDP datagram was dropped because the destination receive queue was full.
+  UdpDroppedRecvQueueFull,
+}
+
+impl Fault {
+  /// Every fault kind defined by this crate.
+  pub const ALL: &'static [Self] = &[
+    Self::DroppedHandleCancelledTask,
+    Self::DroppedLocalHandleCancelledTask,
+    Self::DroppedBlockingHandleCancelledClosure,
+    Self::FillRandomRefused,
+    Self::LookupTookFiveSeconds,
+    Self::ClosureTookOneSecond,
+    Self::HostKilled,
+    Self::HostPowerCut,
+    Self::HostStarted,
+    Self::HostHeld,
+    Self::HostRebound,
+    Self::TcpReadCutPending,
+    Self::TcpShortRead,
+    Self::TcpWriteCutPending,
+    Self::TcpShortWrite,
+    Self::TcpSegmentRetransmitted,
+    Self::TcpLinkReset,
+    Self::TcpWriteTimedOut,
+    Self::TcpDropSentReset,
+    Self::TcpConnectTimedOut,
+    Self::TcpConnectRefused,
+    Self::TcpConnectBacklogRetry,
+    Self::LinkStalled,
+    Self::UdpDroppedLinkDown,
+    Self::UdpDroppedMtu,
+    Self::UdpLost,
+    Self::UdpDuplicated,
+    Self::UdpBitFlipped,
+    Self::UdpEcnMarked,
+    Self::UdpDroppedRecvQueueFull,
+  ];
+}
+
 /// One thing that happened, for the note of a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Note {
@@ -124,11 +227,11 @@ pub(crate) struct State {
   pub(crate) weights: BTreeMap<u64, u32>,
   /// As on smol: a dropped handle cancels its task, and a closure that has not begun.
   pub(crate) drop_cancels: bool,
-  pub(crate) cancels: Vec<u64>,
+  pub(crate) cancels: Vec<(u64, Option<Fault>)>,
   pub(crate) blocking_threads_opt: Option<usize>,
   pub(crate) longest_line: usize,
   pub(crate) longest_wait: Duration,
-  pub(crate) faults: BTreeMap<&'static str, u64>,
+  pub(crate) faults: BTreeMap<Fault, u64>,
   pub(crate) record: Option<Vec<(u64, Duration, &'static str, u64)>>,
   pub(crate) net: NetState,
   pub(crate) hosts: BTreeMap<u64, HostState>,
@@ -246,7 +349,7 @@ impl State {
     }
   }
 
-  pub(crate) fn count(&mut self, fault: &'static str) {
+  pub(crate) fn count(&mut self, fault: Fault) {
     *self.faults.entry(fault).or_insert(0) += 1;
   }
 
@@ -307,7 +410,7 @@ impl State {
   pub(crate) fn schedule_done(&mut self, id: u64, is_lookup: bool) {
     let took = if is_lookup {
       if self.closures.below(32) == 0 {
-        self.count("lookup took five seconds");
+        self.count(Fault::LookupTookFiveSeconds);
         Duration::from_secs(5)
       } else {
         between(
@@ -316,7 +419,7 @@ impl State {
         )
       }
     } else if self.closures.below(64) == 0 {
-      self.count("a closure took a second");
+      self.count(Fault::ClosureTookOneSecond);
       Duration::from_secs(1)
     } else {
       between(
@@ -546,6 +649,7 @@ pub(crate) struct Run {
   pub(crate) current_host: Cell<u64>,
   pub(crate) in_closure: Cell<bool>,
   pub(crate) closure_did_lookup: Cell<bool>,
+  pub(crate) noted: Cell<bool>,
   pub(crate) caught_panics: bool,
   pub(crate) local_tasks: bool,
 }
@@ -562,6 +666,7 @@ impl Run {
       current_host: Cell::new(SCENARIO_HOST),
       in_closure: Cell::new(false),
       closure_did_lookup: Cell::new(false),
+      noted: Cell::new(false),
       caught_panics: options.caught_panics,
       local_tasks: options.local_tasks,
     }

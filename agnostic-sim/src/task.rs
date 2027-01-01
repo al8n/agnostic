@@ -114,7 +114,7 @@ fn poll_sync<O>(slot: &Mutex<Slot<O>>, cx: &mut Context<'_>) -> Poll<Result<O, S
   Poll::Pending
 }
 
-fn request_cancel(shared: &Shared, id: u64, from_drop: bool, fault: &'static str) {
+fn request_cancel(shared: &Shared, id: u64, from_drop: bool, fault: Option<crate::world::Fault>) {
   shared.with(|st| {
     if st.over {
       return;
@@ -122,10 +122,7 @@ fn request_cancel(shared: &Shared, id: u64, from_drop: bool, fault: &'static str
     if from_drop && !st.drop_cancels {
       return;
     }
-    if from_drop {
-      st.count(fault);
-    }
-    st.cancels.push(id);
+    st.cancels.push((id, if from_drop { fault } else { None }));
   });
 }
 
@@ -160,7 +157,7 @@ impl<O> Drop for SimJoinHandle<O> {
         &self.shared,
         self.id,
         true,
-        "a dropped handle cancelled its task",
+        Some(crate::world::Fault::DroppedHandleCancelledTask),
       );
     }
   }
@@ -171,7 +168,7 @@ impl<O> JoinHandle<O> for SimJoinHandle<O> {
 
   fn abort(mut self) {
     self.detached = true;
-    request_cancel(&self.shared, self.id, false, "");
+    request_cancel(&self.shared, self.id, false, None);
   }
 
   fn detach(mut self) {
@@ -218,7 +215,7 @@ impl<O> Drop for SimLocalJoinHandle<O> {
         &self.shared,
         self.id,
         true,
-        "a dropped local handle cancelled its task",
+        Some(crate::world::Fault::DroppedLocalHandleCancelledTask),
       );
     }
   }
@@ -264,7 +261,7 @@ impl<R> Drop for SimBlockingHandle<R> {
         &self.shared,
         self.id,
         true,
-        "a dropped blocking handle cancelled a closure before it began",
+        Some(crate::world::Fault::DroppedBlockingHandleCancelledClosure),
       );
     }
   }
@@ -275,7 +272,7 @@ impl<R> JoinHandle<R> for SimBlockingHandle<R> {
 
   fn abort(mut self) {
     self.detached = true;
-    request_cancel(&self.shared, self.id, false, "");
+    request_cancel(&self.shared, self.id, false, None);
   }
 
   fn detach(mut self) {

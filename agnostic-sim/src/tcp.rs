@@ -27,7 +27,7 @@ use crate::{
     PendingAccept, Piece, StreamState, Waiters, What, dummy_listener,
   },
   runtime::SimRuntime,
-  world::{Due, Note, SCENARIO_HOST, Shared, State, current},
+  world::{Due, Fault, Note, SCENARIO_HOST, Shared, State, current},
 };
 
 #[cfg(unix)]
@@ -1211,7 +1211,7 @@ fn poll_read_id(
       let dst_ip = host_plan_ip(st, local_host, local_ip);
       let plan_rev = st.net.plan_for_hosts(peer_host, src_ip, local_host, dst_ip);
       if plan_rev.cuts && !peek && st.net.link_rng.below(4) == 0 {
-        st.count("tcp read cut (Pending)");
+        st.count(Fault::TcpReadCutPending);
         return (Poll::Pending, wakers, None, true);
       }
 
@@ -1224,7 +1224,7 @@ fn poll_read_id(
       if plan_rev.cuts && !peek && max_want > 1 {
         want = 1 + (st.net.link_rng.below(max_want as u64) as usize);
         if want < max_want {
-          st.count("tcp short read");
+          st.count(Fault::TcpShortRead);
         }
       }
 
@@ -1376,7 +1376,7 @@ fn poll_write_id(
     }
 
     if plan.cuts && st.net.link_rng.below(4) == 0 {
-      st.count("tcp write cut (Pending)");
+      st.count(Fault::TcpWriteCutPending);
       return (Poll::Pending, wakers, None, true);
     }
 
@@ -1385,12 +1385,14 @@ fn poll_write_id(
     if plan.cuts && max_take > 1 {
       take = 1 + (st.net.link_rng.below(max_take as u64) as usize);
       if take < max_take {
-        st.count("tcp short write");
+        st.count(Fault::TcpShortWrite);
       }
     }
 
     let piece = buf[..take].to_vec();
-    st.digest.feed(b'W', take as u64);
+    st.digest.feed(b'W', stream);
+    st.digest.feed(b'w', side as u64);
+    st.digest.feed(b'l', take as u64);
     st.digest.bytes(&piece);
 
     // Mid-stream spurious reset from the link plan goes through `send` on one line or both.
@@ -1404,7 +1406,7 @@ fn poll_write_id(
         sent_any |= send(st, stream, 1 - side, What::Reset);
       }
       if sent_any {
-        st.count("tcp link reset");
+        st.count(Fault::TcpLinkReset);
       }
       return (Poll::Ready(Ok(take)), wakers, None, false);
     }
@@ -1651,6 +1653,8 @@ pub(crate) fn arrive(st: &mut State, stream_id: u64, line: usize, wakers: &mut V
     let next_due = ln.under_way.front().and_then(|p| p.due);
     (piece, next_due)
   };
+  st.digest.feed(b'v', stream_id);
+  st.digest.feed(b'V', line as u64);
   if let Some(due) = next_due {
     let at = due.max(st.now);
     let key = (at, st.next_id());
@@ -1888,7 +1892,7 @@ pub(crate) fn give_up(
   };
   cancel_due(st, arrive_key);
   cancel_due(st, give_up_key);
-  st.count("tcp write timed out (link down)");
+  st.count(Fault::TcpWriteTimedOut);
   maybe_gc_stream(st, stream_id);
 }
 
@@ -1965,7 +1969,7 @@ pub(crate) fn let_go(
         };
         cancel_due(st, give_up_key);
         if was_state == Is::Open && send(st, stream_id, end, What::Reset) {
-          st.count("tcp drop sent reset");
+          st.count(Fault::TcpDropSentReset);
         }
       } else if was_state == Is::Open && was_writing {
         let _ = send(st, stream_id, end, What::End);
@@ -2094,7 +2098,7 @@ pub(crate) fn handle_tcp_connect(
   let dst_host = route_host(st, client_host_id, target);
   if line_cut_for_connect(st, client_host_id, client_addr.ip(), dst_host, target.ip()) {
     st.net.release_tcp_addr(client_host_id, client_addr);
-    st.count("connect timed out (link down)");
+    st.count(Fault::TcpConnectTimedOut);
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::TimedOut));
       if let Some(w) = entry.waker.take() {
@@ -2108,7 +2112,7 @@ pub(crate) fn handle_tcp_connect(
 
   let Some(listener_id) = st.net.find_tcp_listener(server_host_id, internal_target) else {
     st.net.release_tcp_addr(client_host_id, client_addr);
-    st.count("connect refused");
+    st.count(Fault::TcpConnectRefused);
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::ConnectionRefused));
       if let Some(w) = entry.waker.take() {
@@ -2130,7 +2134,7 @@ pub(crate) fn handle_tcp_connect(
         2 => 3,
         _ => 7,
       };
-      st.count("connect backlog retry");
+      st.count(Fault::TcpConnectBacklogRetry);
       let at = st.now.saturating_add(Duration::from_secs(backoff_secs));
       let key = (at, st.next_id());
       st.due.insert(
@@ -2146,7 +2150,7 @@ pub(crate) fn handle_tcp_connect(
       return;
     }
     st.net.release_tcp_addr(client_host_id, client_addr);
-    st.count("connect timed out (link down)");
+    st.count(Fault::TcpConnectTimedOut);
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::TimedOut));
       if let Some(w) = entry.waker.take() {

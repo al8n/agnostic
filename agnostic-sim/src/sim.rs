@@ -27,7 +27,7 @@ use crate::{
   },
   udp::{handle_udp_deliver, handle_udp_refused},
   world::{
-    BOOT, Due, MAIN, Note, Run, SCENARIO_HOST, Shared, Task, World, enter, leave, lock,
+    BOOT, Due, Fault, MAIN, Note, Run, SCENARIO_HOST, Shared, Task, World, enter, leave, lock,
     panic_message,
   },
 };
@@ -41,7 +41,7 @@ pub struct Report {
   steps: u64,
   elapsed: Duration,
   digest: u64,
-  faults: BTreeMap<&'static str, u64>,
+  faults: BTreeMap<Fault, u64>,
   blocking_threads: usize,
   longest_blocking_line: usize,
   longest_blocking_wait: Duration,
@@ -69,7 +69,7 @@ impl Report {
   }
 
   /// How often each simulated fault or edge behaviour happened.
-  pub fn faults(&self) -> &BTreeMap<&'static str, u64> {
+  pub fn faults(&self) -> &BTreeMap<Fault, u64> {
     &self.faults
   }
 
@@ -146,10 +146,14 @@ impl Sim {
         }
         let elapsed = shared.with(|st| st.now.saturating_sub(BOOT));
         if elapsed > self.options.max_time {
+          let waiting = list_waiting(&run, true);
           fail(
             &run,
             id,
-            &format!("exceeded max_time ({:?})", self.options.max_time),
+            &format!(
+              "exceeded max_time ({:?}); waiting tasks: {waiting}",
+              self.options.max_time
+            ),
           );
         }
 
@@ -174,7 +178,7 @@ impl Sim {
         continue;
       }
 
-      if !jump_clock(&run, self.options.max_time) {
+      if !jump_clock(&run, self.options.max_time, true) {
         let waiting = list_waiting(&run, true);
         fail(
           &run,
@@ -248,10 +252,14 @@ impl Sim {
           );
         }
         if elapsed > self.options.max_time {
+          let waiting = list_waiting(&run, false);
           fail(
             &run,
             id,
-            &format!("exceeded max_time ({:?})", self.options.max_time),
+            &format!(
+              "exceeded max_time ({:?}); waiting tasks: {waiting}",
+              self.options.max_time
+            ),
           );
         }
 
@@ -262,7 +270,7 @@ impl Sim {
         continue;
       }
 
-      if !jump_clock(&run, self.options.max_time) {
+      if !jump_clock(&run, self.options.max_time, false) {
         let waiting = list_waiting(&run, false);
         fail(
           &run,
@@ -280,6 +288,23 @@ struct LeaveGuard {
 
 impl Drop for LeaveGuard {
   fn drop(&mut self) {
+    struct FinishGuard {
+      run: Rc<Run>,
+    }
+    impl Drop for FinishGuard {
+      fn drop(&mut self) {
+        if thread::panicking() && !self.run.noted.get() {
+          self.run.noted.set(true);
+          let host_id = self.run.current_host.get();
+          let note = format_failure_note(&self.run, host_id, MAIN, "panic during run or teardown");
+          eprintln!("{note}");
+        }
+        leave();
+      }
+    }
+    let _finish = FinishGuard {
+      run: self.run.clone(),
+    };
     self.run.shared.close();
     let tasks = std::mem::take(&mut *self.run.tasks.borrow_mut());
     let closures = std::mem::take(&mut *self.run.closures.borrow_mut());
@@ -291,7 +316,6 @@ impl Drop for LeaveGuard {
     drop(finishing);
     drop(programs);
     drop(invariants);
-    leave();
   }
 }
 
@@ -312,11 +336,14 @@ fn drain_cancels(run: &Run) {
     if cancels.is_empty() {
       return;
     }
-    for id in cancels {
+    for (id, fault) in cancels {
       let removed_task = run.tasks.borrow_mut().remove(&id);
       if let Some(mut task) = removed_task {
         run.shared.retire_task(id);
         run.shared.with(|st| {
+          if let Some(f) = fault {
+            st.count(f);
+          }
           st.weights.remove(&id);
           st.task_hosts.remove(&id);
           st.digest.feed(b'x', id);
@@ -334,6 +361,9 @@ fn drain_cancels(run: &Run) {
       let removed_closure = run.closures.borrow_mut().remove(&id);
       if let Some((hid, gen_num, body)) = removed_closure {
         let removed_due = run.shared.with(|st| {
+          if let Some(f) = fault {
+            st.count(f);
+          }
           st.digest.feed(b'x', id);
           st.note(Note::Cancel(id));
           st.trace("cancel_closure");
@@ -912,7 +942,7 @@ fn advance_step_clock(shared: &Shared) {
   });
 }
 
-fn jump_clock(run: &Run, max_time: Duration) -> bool {
+fn jump_clock(run: &Run, max_time: Duration, include_main: bool) -> bool {
   let jumped = run.shared.with(|st| {
     let &(next_at, _) = st.due.keys().next()?;
     if next_at > st.now {
@@ -927,7 +957,12 @@ fn jump_clock(run: &Run, max_time: Duration) -> bool {
     return false;
   };
   if elapsed > max_time {
-    fail(run, MAIN, &format!("exceeded max_time ({max_time:?})"));
+    let waiting = list_waiting(run, include_main);
+    fail(
+      run,
+      MAIN,
+      &format!("exceeded max_time ({max_time:?}); waiting tasks: {waiting}"),
+    );
   }
   true
 }
@@ -985,8 +1020,8 @@ fn fail(run: &Run, task_id: u64, reason: &str) -> ! {
   fail_on(run, hid, task_id, reason)
 }
 
-fn fail_on(run: &Run, host_id: u64, task_id: u64, reason: &str) -> ! {
-  let note = run.shared.with(|st| {
+fn format_failure_note(run: &Run, host_id: u64, task_id: u64, reason: &str) -> String {
+  run.shared.with(|st| {
     let mut out = String::new();
     let elapsed = st.now.saturating_sub(BOOT);
     let hname = host_name(st, host_id);
@@ -1002,7 +1037,12 @@ fn fail_on(run: &Run, host_id: u64, task_id: u64, reason: &str) -> ! {
     }
     let _ = writeln!(out, "repeat: AGNOSTIC_SIM_SEED=0x{:x} cargo test", st.seed);
     out
-  });
+  })
+}
+
+fn fail_on(run: &Run, host_id: u64, task_id: u64, reason: &str) -> ! {
+  run.noted.set(true);
+  let note = format_failure_note(run, host_id, task_id, reason);
   panic!("{note}");
 }
 

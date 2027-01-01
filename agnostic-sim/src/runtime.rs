@@ -85,7 +85,7 @@ impl LocalRuntimeLite for SimRuntime {
     let run = current();
     run.shared.with(|st| {
       if st.no_chance {
-        st.count("fill_random refused");
+        st.count(crate::world::Fault::FillRandomRefused);
         st.note(Note::Refused);
         st.trace("fill_random_refused");
         return Err(RandomError::unavailable());

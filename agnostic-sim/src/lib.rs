@@ -30,7 +30,7 @@ pub use tcp::{
   SimIncoming, SimOwnedReadHalf, SimOwnedWriteHalf, SimReuniteError, SimTcpListener, SimTcpStream,
 };
 pub use udp::{Message, Received, SimUdpSocket};
-pub use world::World;
+pub use world::{Fault, World};
 
 /// Simulated network stack implementing [`agnostic_net::Net`].
 #[derive(Debug, Default, Clone, Copy)]

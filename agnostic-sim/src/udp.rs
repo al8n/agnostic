@@ -18,13 +18,17 @@ use crate::{
     resolve_bind_addr, route_host, to_internal_addr,
   },
   net::{
-    DEFAULT_UDP_QUEUE_BYTES, Ecn, InboundDatagram, NetEvent, NetState, UdpState, Waiters,
-    dummy_listener,
+    DEFAULT_UDP_QUEUE_BYTES, Ecn, InboundDatagram, NetEvent, NetState, UDP_DGRAM_OVERHEAD,
+    UdpState, Waiters, dummy_listener,
   },
   runtime::SimRuntime,
   tcp::wake_all,
-  world::{Due, Note, Shared, State, current},
+  world::{Due, Fault, Note, Shared, State, current},
 };
+
+fn dgram_cost(len: usize) -> usize {
+  len.saturating_add(UDP_DGRAM_OVERHEAD)
+}
 
 #[cfg(unix)]
 impl std::os::unix::io::AsFd for SimUdpSocket {
@@ -290,7 +294,7 @@ impl SimUdpSocket {
         return (Poll::Ready(Err(io::Error::from(kind))), None);
       }
       if let Some(dgram) = sock.recv_buf.pop_front() {
-        sock.recv_bytes = sock.recv_bytes.saturating_sub(dgram.data.len());
+        sock.recv_bytes = sock.recv_bytes.saturating_sub(dgram_cost(dgram.data.len()));
         let copy_len = out.len().min(dgram.data.len());
         out[..copy_len].copy_from_slice(&dgram.data[..copy_len]);
         return (
@@ -751,7 +755,9 @@ fn poll_recv_udp(
         && front.from != peer
       {
         if let Some(dropped) = sock.recv_buf.pop_front() {
-          sock.recv_bytes = sock.recv_bytes.saturating_sub(dropped.data.len());
+          sock.recv_bytes = sock
+            .recv_bytes
+            .saturating_sub(dgram_cost(dropped.data.len()));
         }
         continue;
       }
@@ -764,7 +770,7 @@ fn poll_recv_udp(
         (n, front.from)
       } else {
         let dgram = sock.recv_buf.pop_front().unwrap();
-        sock.recv_bytes = sock.recv_bytes.saturating_sub(dgram.data.len());
+        sock.recv_bytes = sock.recv_bytes.saturating_sub(dgram_cost(dgram.data.len()));
         let n = buf.len().min(dgram.data.len());
         buf[..n].copy_from_slice(&dgram.data[..n]);
         (n, dgram.from)
@@ -838,24 +844,26 @@ fn send_datagram(
     };
 
     st.digest.feed(b'U', buf.len() as u64);
+    NetState::digest_addr(&mut st.digest, b'F', from);
+    NetState::digest_addr(&mut st.digest, b'T', target);
     st.digest.bytes(buf);
     st.note(Note::UdpSend(buf.len()));
 
     if plan.down {
-      st.count("udp dropped (link down)");
+      st.count(Fault::UdpDroppedLinkDown);
       return Ok(buf.len());
     }
     if buf.len() > plan.mtu {
-      st.count("udp dropped (mtu)");
+      st.count(Fault::UdpDroppedMtu);
       return Ok(buf.len());
     }
     if plan.loss > 0 && st.net.link_rng.below(1000) < u64::from(plan.loss) {
-      st.count("udp lost");
+      st.count(Fault::UdpLost);
       return Ok(buf.len());
     }
 
     let copies = if plan.copies > 0 && st.net.link_rng.below(1000) < u64::from(plan.copies) {
-      st.count("udp duplicated");
+      st.count(Fault::UdpDuplicated);
       2
     } else {
       1
@@ -870,13 +878,13 @@ fn send_datagram(
         let idx = st.net.link_rng.below(data.len() as u64) as usize;
         let bit = 1u8 << (st.net.link_rng.below(8) as u8);
         data[idx] ^= bit;
-        st.count("udp bit flipped");
+        st.count(Fault::UdpBitFlipped);
       }
       let out_ecn = if plan.ecn_marks > 0
         && matches!(ecn, Some(Ecn::Ect0 | Ecn::Ect1 | Ecn::Ce))
         && st.net.link_rng.below(1000) < u64::from(plan.ecn_marks)
       {
-        st.count("udp ecn marked");
+        st.count(Fault::UdpEcnMarked);
         Some(Ecn::Ce)
       } else {
         ecn
@@ -892,7 +900,7 @@ fn send_datagram(
       if plan.stalls_ppm > 0 && st.net.link_rng.below(1_000_000) < u64::from(plan.stalls_ppm) {
         let stall = crate::rng::between(&mut st.net.link_rng, plan.stall_duration.clone());
         delay = delay.saturating_add(stall);
-        st.count("link stalled");
+        st.count(Fault::LinkStalled);
       }
 
       let key = (st.now.saturating_add(delay), st.next_id());
@@ -953,14 +961,15 @@ pub(crate) fn handle_udp_deliver(
     return;
   };
 
+  let cost = dgram_cost(data.len());
   let Some(sock) = st.net.udp_sockets.get_mut(&dst_id) else {
     return;
   };
-  if sock.recv_bytes.saturating_add(data.len()) > sock.recv_cap {
-    st.count("udp dropped (receive queue full)");
+  if sock.recv_bytes.saturating_add(cost) > sock.recv_cap {
+    st.count(Fault::UdpDroppedRecvQueueFull);
     return;
   }
-  sock.recv_bytes = sock.recv_bytes.saturating_add(data.len());
+  sock.recv_bytes = sock.recv_bytes.saturating_add(cost);
   sock.recv_buf.push_back(InboundDatagram {
     data,
     from,
@@ -968,6 +977,9 @@ pub(crate) fn handle_udp_deliver(
     ecn,
   });
   sock.recv_waiters.wake_all(wakers);
+  st.digest.feed(b'u', dst_id);
+  NetState::digest_addr(&mut st.digest, b'f', from);
+  NetState::digest_addr(&mut st.digest, b't', internal_to);
 }
 
 pub(crate) fn handle_udp_refused(st: &mut State, src_id: u64, wakers: &mut Vec<std::task::Waker>) {

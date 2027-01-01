@@ -12,7 +12,7 @@ use std::{
   time::Duration,
 };
 
-use crate::world::{LocalFuture, SCENARIO_HOST, Shared, State, current};
+use crate::world::{Fault, LocalFuture, SCENARIO_HOST, Shared, State, current};
 
 pub(crate) type ProgramFactory = Rc<dyn Fn() -> LocalFuture>;
 
@@ -173,7 +173,7 @@ impl Host {
       }
       st.host_actions.push((self.id, HostAction::Kill));
       st.digest.feed(b'K', self.id);
-      st.count("host killed");
+      st.count(Fault::HostKilled);
     });
   }
 
@@ -188,7 +188,7 @@ impl Host {
       }
       st.host_actions.push((self.id, HostAction::CutPower));
       st.digest.feed(b'Z', self.id);
-      st.count("host power cut");
+      st.count(Fault::HostPowerCut);
     });
   }
 
@@ -201,7 +201,7 @@ impl Host {
       }
       st.host_actions.push((self.id, HostAction::Start));
       st.digest.feed(b'A', self.id);
-      st.count("host started");
+      st.count(Fault::HostStarted);
     });
   }
 
@@ -213,7 +213,7 @@ impl Host {
         h.held = true;
       }
       st.digest.feed(b'H', self.id);
-      st.count("host held");
+      st.count(Fault::HostHeld);
     });
   }
 
@@ -255,7 +255,7 @@ impl Host {
         }
       }
       st.digest.feed(b'N', self.id);
-      st.count("host rebound");
+      st.count(Fault::HostRebound);
     });
   }
 

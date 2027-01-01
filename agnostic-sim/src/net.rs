@@ -6,7 +6,10 @@ use std::{
   task::Waker,
 };
 
-use crate::rng::{Dice, Xoshiro, between, nanos};
+use crate::{
+  rng::{Dice, Xoshiro, between, nanos},
+  world::Fault,
+};
 
 /// Dummy OS listener backing the `AsFd` / `AsSocket` trait bounds on simulated sockets.
 /// Options set on it have no effect; reading/writing it is unsupported.
@@ -214,6 +217,7 @@ fn log_draw(dice: &mut Dice, min: u64, max: u64) -> u64 {
 
 pub(crate) const DEFAULT_BACKLOG: usize = 128;
 pub(crate) const DEFAULT_UDP_QUEUE_BYTES: usize = 256 * 1024;
+pub(crate) const UDP_DGRAM_OVERHEAD: usize = 576;
 const EPHEMERAL_START: u16 = 32_768;
 const EPHEMERAL_SPAN: u64 = 32_768;
 
@@ -675,7 +679,7 @@ impl NetState {
     now: Duration,
     len: usize,
     busy_until: &mut Duration,
-    faults: &mut BTreeMap<&'static str, u64>,
+    faults: &mut BTreeMap<Fault, u64>,
   ) -> Duration {
     let mut base = (*busy_until).max(now);
     if plan.rate > 0 && len > 0 {
@@ -687,7 +691,7 @@ impl NetState {
     if plan.stalls_ppm > 0 && self.link_rng.below(1_000_000) < u64::from(plan.stalls_ppm) {
       let stall = between(&mut self.link_rng, plan.stall_duration.clone());
       base = base.saturating_add(stall);
-      *faults.entry("link stalled").or_insert(0) += 1;
+      *faults.entry(Fault::LinkStalled).or_insert(0) += 1;
     }
     *busy_until = base;
 
@@ -699,7 +703,7 @@ impl NetState {
         arrival = arrival.saturating_add(Duration::from_millis(backoff_ms));
         backoff_ms = backoff_ms.saturating_mul(2).saturating_add(200);
         drops += 1;
-        *faults.entry("tcp segment retransmitted").or_insert(0) += 1;
+        *faults.entry(Fault::TcpSegmentRetransmitted).or_insert(0) += 1;
       }
     }
     arrival
