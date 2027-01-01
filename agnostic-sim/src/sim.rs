@@ -553,7 +553,7 @@ fn process_due(run: &Run) {
               to,
               data,
               ecn,
-            } => handle_udp_deliver(st, src_host, src_id, from, to, data, ecn, &mut wakers),
+            } => handle_udp_deliver(st, (src_host, src_id), from, to, data, ecn, &mut wakers),
             NetEvent::UdpRefused { src_id } => handle_udp_refused(st, src_id, &mut wakers),
           }
           wakers

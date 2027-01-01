@@ -944,8 +944,7 @@ fn send_datagram(
 
 pub(crate) fn handle_udp_deliver(
   st: &mut State,
-  src_host: u64,
-  src_id: u64,
+  (src_host, src_id): (u64, u64),
   from: SocketAddr,
   to: SocketAddr,
   data: Vec<u8>,

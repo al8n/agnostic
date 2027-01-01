@@ -29,14 +29,6 @@ fn std_base() -> StdInstant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SimInstant(pub(crate) Duration);
 
-impl SimInstant {
-  /// The uptime represented by this instant.
-  #[inline]
-  pub(crate) const fn uptime(self) -> Duration {
-    self.0
-  }
-}
-
 impl From<StdInstant> for SimInstant {
   fn from(instant: StdInstant) -> Self {
     Self(instant.saturating_duration_since(std_base()))

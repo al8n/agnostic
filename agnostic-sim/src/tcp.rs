@@ -1487,7 +1487,7 @@ fn line_cut_for_connect(
     || st.net.plan_for_hosts(dh, d_ip, src_host, s_ip).down
 }
 
-/// 1. Whether `line` of `stream_id` is currently cut (either direction down, destination dark,
+/// Whether `line` of `stream_id` is currently cut (either direction down, destination dark,
 /// or destination parted by `rebind`).
 pub(crate) fn cut(st: &State, stream_id: u64, line: usize) -> bool {
   let Some(s) = st.net.tcp_streams.get(&stream_id) else {
@@ -1507,7 +1507,7 @@ pub(crate) fn cut(st: &State, stream_id: u64, line: usize) -> bool {
   )
 }
 
-/// 2. Enqueues `what` onto `lines[line]` of `stream_id`. Returns `true` if the piece entered the
+/// Enqueues `what` onto `lines[line]` of `stream_id`. Returns `true` if the piece entered the
 /// line, or `false` if a `Reset` met a cut line and was dropped.
 pub(crate) fn send(st: &mut State, stream_id: u64, line: usize, what: What) -> bool {
   if !st.net.tcp_streams.contains_key(&stream_id) {
@@ -1597,7 +1597,7 @@ pub(crate) fn send(st: &mut State, stream_id: u64, line: usize, what: What) -> b
   true
 }
 
-/// 3. Delivers the first piece on `lines[line]` of `stream_id`.
+/// Delivers the first piece on `lines[line]` of `stream_id`.
 pub(crate) fn arrive(st: &mut State, stream_id: u64, line: usize, wakers: &mut Vec<Waker>) {
   if !st.net.tcp_streams.contains_key(&stream_id) {
     return;
@@ -1782,7 +1782,7 @@ pub(crate) fn arrive(st: &mut State, stream_id: u64, line: usize, wakers: &mut V
   maybe_gc_stream(st, stream_id);
 }
 
-/// 4. Called after every plan change, `heal`, and `Host::start`: resumes waiting pieces on lines
+/// Called after every plan change, `heal`, and `Host::start`: resumes waiting pieces on lines
 /// that are no longer cut and wakes any writer whose line now has room.
 pub(crate) fn look_again(st: &mut State, wakers: &mut Vec<Waker>) {
   let ids: Vec<u64> = st.net.tcp_streams.keys().copied().collect();
@@ -1855,7 +1855,7 @@ pub(crate) fn look_again(st: &mut State, wakers: &mut Vec<Waker>) {
   }
 }
 
-/// 5. Write-timeout event: if `stuck_since` still matches `since`, clears `under_way` and marks
+/// Write-timeout event: if `stuck_since` still matches `since`, clears `under_way` and marks
 /// the writing end `TimedOut`.
 pub(crate) fn give_up(
   st: &mut State,
@@ -1896,7 +1896,7 @@ pub(crate) fn give_up(
   maybe_gc_stream(st, stream_id);
 }
 
-/// 6. Releases one end of `stream_id` due to handle drop, host kill, or power loss.
+/// Releases one end of `stream_id` due to handle drop, host kill, or power loss.
 pub(crate) fn let_go(
   st: &mut State,
   stream_id: u64,

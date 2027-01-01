@@ -82,11 +82,10 @@ impl LocalRuntimeLite for SimRuntime {
         st.trace("fill_random_refused");
         return Err(RandomError::unavailable());
       }
-      let mut chunks = out.chunks_exact_mut(8);
-      for chunk in chunks.by_ref() {
-        chunk.copy_from_slice(&st.program.next_u64().to_le_bytes());
+      let (chunks, rem) = out.as_chunks_mut::<8>();
+      for chunk in chunks {
+        *chunk = st.program.next_u64().to_le_bytes();
       }
-      let rem = chunks.into_remainder();
       if !rem.is_empty() {
         let word = st.program.next_u64().to_le_bytes();
         rem.copy_from_slice(&word[..rem.len()]);

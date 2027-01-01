@@ -251,9 +251,9 @@ impl Host {
       // Existing TCP streams on this host are parted: peer writes lead nowhere until timeout,
       // and writes from this host come from an unknown address and are answered with a reset.
       for s in st.net.tcp_streams.values_mut() {
-        for side in 0..2 {
-          if s.ends[side].host == self.id {
-            s.ends[side].rebound = true;
+        for end in &mut s.ends {
+          if end.host == self.id {
+            end.rebound = true;
           }
         }
       }
