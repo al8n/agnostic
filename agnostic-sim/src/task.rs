@@ -14,8 +14,7 @@ use std::{
 
 use agnostic_lite::{
   AfterHandle, AfterHandleError, AsyncAfterSpawner, AsyncBlockingSpawner, AsyncLocalSpawner,
-  AsyncSpawner, JoinHandle, LocalJoinHandle, Yielder,
-  time::{AsyncLocalSleep, Instant},
+  AsyncSpawner, JoinHandle, LocalJoinHandle, Yielder, time::Instant,
 };
 
 use crate::{
