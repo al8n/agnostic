@@ -475,4 +475,42 @@ mod smol_races {
       );
     });
   }
+
+  #[test]
+  fn smol_detached_panicking_output_drop_does_not_abort_executor() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct PanicOnDrop(Arc<AtomicUsize>);
+
+    impl Drop for PanicOnDrop {
+      fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("detached output drop panic");
+      }
+    }
+
+    futures::executor::block_on(async {
+      let drops = Arc::new(AtomicUsize::new(0));
+      let drops_t = Arc::clone(&drops);
+      let handle =
+        SmolSpawner::spawn_after(
+          Duration::from_millis(5),
+          async move { PanicOnDrop(drops_t) },
+        );
+      handle.detach();
+
+      for _ in 0..200 {
+        if drops.load(Ordering::SeqCst) == 1 {
+          break;
+        }
+        async_io::Timer::after(Duration::from_millis(5)).await;
+      }
+      assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+      let out = SmolSpawner::spawn_after(Duration::from_millis(5), async { 42u32 })
+        .await
+        .expect("second task must run after detached panicking output drop");
+      assert_eq!(out, 42);
+    });
+  }
 }

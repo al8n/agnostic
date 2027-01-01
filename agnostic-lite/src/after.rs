@@ -1192,4 +1192,63 @@ mod tests {
     drop(core);
     assert_eq!(dropped.load(Ordering::SeqCst), 2);
   }
+
+  #[test]
+  fn slot_drops_unclaimed_output_where_noticed_not_on_task_drop() {
+    struct PanicOnDrop(Arc<AtomicUsize>);
+
+    impl Drop for PanicOnDrop {
+      fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("unclaimed output drop panic");
+      }
+    }
+
+    // (a) Handle goes first: the task drops the unclaimed output inside `poll`, not on task drop.
+    set_fake_now(Duration::ZERO);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let SlotPair { core, task } = new_slot::<_, FakeSleep, _, ()>(
+      FakeInstant(Duration::ZERO),
+      Some(FakeInstant(Duration::ZERO)),
+      core::future::ready(PanicOnDrop(Arc::clone(&drops))),
+      fake_now,
+    );
+    drop(core);
+    let waker = Waker::from(CountWaker::new());
+    let mut cx = Context::from_waker(&waker);
+    let mut task = Box::pin(task);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = task.as_mut().poll(&mut cx);
+    }));
+    assert!(
+      res.is_err(),
+      "dropping unclaimed output must unwind inside poll"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(task);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // (b) Task finishes first, then handle goes: the handle drops the unclaimed output in `Drop`.
+    set_fake_now(Duration::ZERO);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let SlotPair { core, task } = new_slot::<_, FakeSleep, _, ()>(
+      FakeInstant(Duration::ZERO),
+      Some(FakeInstant(Duration::ZERO)),
+      core::future::ready(PanicOnDrop(Arc::clone(&drops))),
+      fake_now,
+    );
+    let mut task = Box::pin(task);
+    assert!(task.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+      drop(core);
+    }));
+    assert!(
+      res.is_err(),
+      "dropping handle with unclaimed output must drop it in handle Drop"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(task);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+  }
 }
