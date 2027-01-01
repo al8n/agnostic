@@ -365,15 +365,34 @@ impl<O, E: JoinErrorFactory> Future for SlotHandle<O, E> {
   type Output = Result<Result<O, Canceled>, E>;
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let mut inner = lock(&self.inner);
-    if let Some(outcome) = inner.outcome.take() {
-      return Poll::Ready(Ok(outcome));
-    }
-    if inner.closed {
-      return Poll::Ready(Err(E::join_error()));
-    }
-    inner.waker = Some(cx.waker().clone());
-    Poll::Pending
+    let mut old_waker = None;
+    let poll = {
+      let mut inner = lock(&self.inner);
+      if let Some(outcome) = inner.outcome.take() {
+        Poll::Ready(Ok(outcome))
+      } else if inner.closed {
+        Poll::Ready(Err(E::join_error()))
+      } else {
+        let replace = inner
+          .waker
+          .as_ref()
+          .is_none_or(|w| !w.will_wake(cx.waker()));
+        if replace {
+          old_waker = inner.waker.replace(cx.waker().clone());
+        }
+        Poll::Pending
+      }
+    };
+    drop(old_waker);
+    poll
+  }
+}
+
+#[cfg(any(feature = "smol", feature = "wasm", test))]
+impl<O, E> Drop for SlotHandle<O, E> {
+  fn drop(&mut self) {
+    let waker = lock(&self.inner).waker.take();
+    drop(waker);
   }
 }
 
