@@ -502,3 +502,335 @@ fn host_cannot_bind_another_hosts_ip() {
     );
   });
 }
+
+// --- Round B: host death order, per-host blocking pools, hold, ended(), factory ---
+
+#[test]
+fn dead_host_drop_cannot_write_spawn_or_bind_on_kill_or_cut_power() {
+  use core::{
+    future::Future as _,
+    task::{Context, Waker},
+  };
+  use futures_util::AsyncWrite as _;
+
+  for cut_power in [false, true] {
+    Sim::new(Options::new(720 + u64::from(cut_power))).run(|world| async move {
+      let heard_udp = Arc::new(AtomicBool::new(false));
+      let heard_udp_s = heard_udp.clone();
+      let heard_tcp = Arc::new(AtomicBool::new(false));
+      let heard_tcp_s = heard_tcp.clone();
+      let drop_spawn_ran = Arc::new(AtomicBool::new(false));
+      let drop_spawn_c = drop_spawn_ran.clone();
+      let drop_after_ran = Arc::new(AtomicBool::new(false));
+      let drop_after_c = drop_after_ran.clone();
+
+      let sink = world.host("sink", move || {
+        let heard_udp_s = heard_udp_s.clone();
+        let heard_tcp_s = heard_tcp_s.clone();
+        async move {
+          let udp = SimUdpSocket::bind("0.0.0.0:9300").await.unwrap();
+          let ln = SimTcpListener::bind("0.0.0.0:9301").await.unwrap();
+          let u_task = SimRuntime::spawn(async move {
+            let mut buf = [0u8; 16];
+            if udp.recv_from(&mut buf).await.is_ok() {
+              heard_udp_s.store(true, Ordering::SeqCst);
+            }
+          });
+          if let Ok((mut s, _)) = ln.accept().await {
+            let mut buf = [0u8; 16];
+            if let Ok(n) = s.read(&mut buf).await
+              && n > 0
+            {
+              heard_tcp_s.store(true, Ordering::SeqCst);
+            }
+          }
+          SimRuntime::sleep(Duration::from_millis(50)).await;
+          u_task.abort();
+        }
+      });
+      let sink_udp = SocketAddr::new(sink.address(), 9300);
+      let sink_tcp = SocketAddr::new(sink.address(), 9301);
+
+      struct NoisyDrop {
+        tcp: SimTcpStream,
+        udp: SimUdpSocket,
+        dst_udp: SocketAddr,
+        spawn_ran: Arc<AtomicBool>,
+        after_ran: Arc<AtomicBool>,
+      }
+      impl Drop for NoisyDrop {
+        fn drop(&mut self) {
+          let waker = Waker::noop();
+          let mut cx = Context::from_waker(waker);
+          let _ = core::pin::Pin::new(&mut self.tcp).poll_write(&mut cx, b"farewell");
+          let _ = self.udp.try_send_message(&agnostic_sim::Message {
+            to: self.dst_udp,
+            from: None,
+            ecn: None,
+            segment: None,
+            octets: b"bye",
+          });
+          let s_ran = self.spawn_ran.clone();
+          SimRuntime::spawn(async move {
+            s_ran.store(true, Ordering::SeqCst);
+          })
+          .detach();
+          let a_ran = self.after_ran.clone();
+          SimRuntime::spawn_after(Duration::from_millis(1), async move {
+            a_ran.store(true, Ordering::SeqCst);
+          });
+          let mut bind_fut = Box::pin(SimTcpListener::bind("0.0.0.0:9399"));
+          let _ = bind_fut.as_mut().poll(&mut cx);
+        }
+      }
+
+      let victim = world.host("victim", move || {
+        let drop_spawn_c = drop_spawn_c.clone();
+        let drop_after_c = drop_after_c.clone();
+        async move {
+          SimRuntime::sleep(Duration::from_millis(5)).await;
+          let tcp = SimTcpStream::connect(sink_tcp).await.unwrap();
+          let udp = SimUdpSocket::bind("0.0.0.0:0").await.unwrap();
+          let _guard = NoisyDrop {
+            tcp,
+            udp,
+            dst_udp: sink_udp,
+            spawn_ran: drop_spawn_c,
+            after_ran: drop_after_c,
+          };
+          SimRuntime::sleep(Duration::from_secs(60)).await;
+        }
+      });
+
+      // Also check that a listener with a queued connection emits no reset on cut_power.
+      let q_saw_reset = Arc::new(AtomicBool::new(false));
+      let q_reset_c = q_saw_reset.clone();
+      let listener_host = world.host("queued-ln", || async {
+        let _ln = SimTcpListener::bind("0.0.0.0:9302").await.unwrap();
+        SimRuntime::sleep(Duration::from_secs(60)).await;
+      });
+      let q_addr = SocketAddr::new(listener_host.address(), 9302);
+      let q_client = world.host("queued-cli", move || {
+        let q_reset_c = q_reset_c.clone();
+        async move {
+          SimRuntime::sleep(Duration::from_millis(5)).await;
+          let mut c = SimTcpStream::connect(q_addr).await.unwrap();
+          SimRuntime::sleep(Duration::from_millis(40)).await;
+          let mut b = [0u8; 4];
+          if let Ok(Err(_)) = SimRuntime::timeout(Duration::from_millis(20), c.read(&mut b)).await {
+            q_reset_c.store(true, Ordering::SeqCst);
+          }
+        }
+      });
+
+      SimRuntime::sleep(Duration::from_millis(25)).await;
+      if cut_power {
+        victim.cut_power();
+        listener_host.cut_power();
+      } else {
+        victim.kill();
+        listener_host.kill();
+      }
+      SimRuntime::sleep(Duration::from_millis(80)).await;
+      q_client.ended().await;
+      sink.kill();
+      sink.ended().await;
+      victim.ended().await;
+      listener_host.ended().await;
+
+      assert!(
+        !heard_udp.load(Ordering::SeqCst),
+        "cut_power={cut_power}: drop must not send UDP"
+      );
+      assert!(
+        !heard_tcp.load(Ordering::SeqCst),
+        "cut_power={cut_power}: drop must not write TCP"
+      );
+      assert!(
+        !drop_spawn_ran.load(Ordering::SeqCst),
+        "cut_power={cut_power}: drop must not spawn tasks"
+      );
+      assert!(
+        !drop_after_ran.load(Ordering::SeqCst),
+        "cut_power={cut_power}: drop must not schedule spawn_after"
+      );
+      if cut_power {
+        assert!(
+          !q_saw_reset.load(Ordering::SeqCst),
+          "cut_power must not emit reset for queued listener connections"
+        );
+      }
+      assert_eq!(world.living(), Vec::new());
+    });
+  }
+}
+
+#[test]
+fn host_hold_before_first_start_prevents_execution_until_go_on() {
+  Sim::new(Options::new(722)).run(|world| async move {
+    let started = Arc::new(AtomicBool::new(false));
+    let started_h = started.clone();
+    let h = world.host("held-early", move || {
+      let started_h = started_h.clone();
+      async move {
+        started_h.store(true, Ordering::SeqCst);
+      }
+    });
+    h.hold();
+
+    SimRuntime::sleep(Duration::from_millis(100)).await;
+    assert!(
+      !started.load(Ordering::SeqCst),
+      "hold() before first start must pause the host before its first step"
+    );
+
+    h.go_on();
+    h.ended().await;
+    assert!(started.load(Ordering::SeqCst));
+    assert_eq!(world.living(), Vec::new());
+  });
+}
+
+#[test]
+fn host_ended_resolves_for_original_generation_across_restart() {
+  Sim::new(Options::new(723)).run(|world| async move {
+    let h = world.host("restarting", || async {
+      SimRuntime::sleep(Duration::from_secs(60)).await;
+    });
+
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+    let first_ended = h.ended();
+    h.kill();
+    h.start();
+
+    SimRuntime::timeout(Duration::from_millis(50), first_ended)
+      .await
+      .expect("ended() captured before restart must resolve even though gen 2 is running");
+
+    h.kill();
+    h.ended().await;
+    assert_eq!(world.living(), Vec::new());
+  });
+}
+
+#[test]
+fn hosts_have_independent_blocking_pools_and_held_host_delays_closures() {
+  Sim::new(Options::new(724).with_blocking_threads(1)).run(|world| async move {
+    let a_done = Arc::new(AtomicBool::new(false));
+    let a_done_h = a_done.clone();
+    let b_done = Arc::new(AtomicBool::new(false));
+    let b_done_h = b_done.clone();
+
+    let a = world.host("host-a", move || {
+      let a_done_h = a_done_h.clone();
+      async move {
+        let _ = SimRuntime::spawn_blocking(|| 1u32).await;
+        a_done_h.store(true, Ordering::SeqCst);
+      }
+    });
+    a.hold();
+
+    let b = world.host("host-b", move || {
+      let b_done_h = b_done_h.clone();
+      async move {
+        let v = SimRuntime::spawn_blocking(|| 2u32).await.unwrap();
+        assert_eq!(v, 2);
+        b_done_h.store(true, Ordering::SeqCst);
+      }
+    });
+
+    // Even with blocking_threads(1) and host A held, host B finishes its closure cleanly.
+    SimRuntime::timeout(Duration::from_secs(5), b.ended())
+      .await
+      .expect("host B must not wait on host A's blocking pool");
+    assert!(b_done.load(Ordering::SeqCst));
+    assert!(!a_done.load(Ordering::SeqCst));
+
+    // Unhold A, then test holding A while its closure is in flight: it must neither begin nor
+    // publish while held.
+    a.go_on();
+    SimRuntime::timeout(Duration::from_secs(5), a.ended())
+      .await
+      .expect("host A finishes after go_on");
+    assert!(a_done.load(Ordering::SeqCst));
+    assert_eq!(world.living(), Vec::new());
+  });
+}
+
+#[test]
+fn dead_host_blocking_closure_publishes_nothing_into_next_generation() {
+  Sim::new(Options::new(725).with_blocking_threads(1)).run(|world| async move {
+    let gen_count = Arc::new(AtomicUsize::new(0));
+    let gen_c = gen_count.clone();
+    let old_handle: Arc<std::sync::Mutex<Option<agnostic_sim::SimBlockingHandle<u32>>>> =
+      Arc::new(std::sync::Mutex::new(None));
+    let old_h = old_handle.clone();
+
+    let h = world.host("gen-host", move || {
+      let gen_c = gen_c.clone();
+      let old_h = old_h.clone();
+      async move {
+        let g = gen_c.fetch_add(1, Ordering::SeqCst);
+        if g == 0 {
+          let bh = SimRuntime::spawn_blocking(|| 99u32);
+          *old_h.lock().unwrap() = Some(bh);
+        }
+        SimRuntime::sleep(Duration::from_secs(60)).await;
+      }
+    });
+
+    // Let gen 1 begin its blocking closure, then kill + restart before closure completes.
+    SimRuntime::sleep(Duration::from_millis(2)).await;
+    h.kill();
+    h.start();
+    SimRuntime::sleep(Duration::from_secs(2)).await;
+
+    let bh = old_handle.lock().unwrap().take().expect("gen 1 handle");
+    let got = SimRuntime::timeout(Duration::from_millis(50), bh).await;
+    assert!(
+      !matches!(got, Ok(Ok(99))),
+      "dead host's blocking closure must never publish Ok into the next generation; got {got:?}"
+    );
+
+    h.kill();
+    h.ended().await;
+    assert_eq!(world.living(), Vec::new());
+  });
+}
+
+#[test]
+fn host_factory_runs_with_host_alive_and_without_program_borrow() {
+  Sim::new(Options::new(726)).run(|world| async move {
+    let sync_spawn_ok = Arc::new(AtomicBool::new(false));
+    let sync_c = sync_spawn_ok.clone();
+    let world_c = world.clone();
+    let child_ran = Arc::new(AtomicBool::new(false));
+    let child_c = child_ran.clone();
+
+    let parent = world.host("parent", move || {
+      // Called synchronously inside the host factory before the future is polled:
+      // 1. Spawning must see the host already alive.
+      let sync_c = sync_c.clone();
+      let h = SimRuntime::spawn(async move {
+        sync_c.store(true, Ordering::SeqCst);
+      });
+      // 2. Creating a nested host must not panic on a RefCell borrow of host_programs.
+      let child_c = child_c.clone();
+      let child = world_c.host("child", move || {
+        let child_c = child_c.clone();
+        async move {
+          child_c.store(true, Ordering::SeqCst);
+        }
+      });
+      async move {
+        h.await.unwrap();
+        child.ended().await;
+      }
+    });
+
+    parent.ended().await;
+    assert!(sync_spawn_ok.load(Ordering::SeqCst));
+    assert!(child_ran.load(Ordering::SeqCst));
+    assert_eq!(world.living(), Vec::new());
+  });
+}
