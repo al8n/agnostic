@@ -26,6 +26,8 @@ use crate::{
   world::{Due, Fault, Note, Shared, State, current},
 };
 
+const UDP_MAX_QUEUE_WAIT: Duration = Duration::from_millis(200);
+
 fn dgram_cost(len: usize) -> usize {
   len.saturating_add(UDP_DGRAM_OVERHEAD)
 }
@@ -890,20 +892,39 @@ fn send_datagram(
         ecn
       };
 
-      let mut delay = st.net.draw_delay(&plan);
-      if plan.rate > 0 && !data.is_empty() {
-        let tx_ns = (u128::from(data.len() as u64) * 1_000_000_000) / u128::from(plan.rate);
-        delay = delay.saturating_add(Duration::from_nanos(
+      let prop_delay = st.net.draw_delay(&plan);
+      let mut depart = st.now;
+      if plan.rate > 0 {
+        let rate_key = (src_host, dst_host.unwrap_or(u64::MAX));
+        let busy = st
+          .net
+          .udp_busy_until
+          .get(&rate_key)
+          .copied()
+          .unwrap_or(st.now)
+          .max(st.now);
+        if busy.saturating_sub(st.now) > UDP_MAX_QUEUE_WAIT {
+          st.count(Fault::UdpDroppedRateQueue);
+          continue;
+        }
+        let tx_ns = if data.is_empty() {
+          0
+        } else {
+          (u128::from(data.len() as u64) * 1_000_000_000) / u128::from(plan.rate)
+        };
+        depart = busy.saturating_add(Duration::from_nanos(
           u64::try_from(tx_ns).unwrap_or(u64::MAX),
         ));
+        st.net.udp_busy_until.insert(rate_key, depart);
       }
+      let mut arrival = depart.saturating_add(prop_delay);
       if plan.stalls_ppm > 0 && st.net.link_rng.below(1_000_000) < u64::from(plan.stalls_ppm) {
         let stall = crate::rng::between(&mut st.net.link_rng, plan.stall_duration.clone());
-        delay = delay.saturating_add(stall);
+        arrival = arrival.saturating_add(stall);
         st.count(Fault::LinkStalled);
       }
 
-      let key = (st.now.saturating_add(delay), st.next_id());
+      let key = (arrival, st.next_id());
       st.due.insert(
         key,
         Due::Net(NetEvent::UdpDeliver {

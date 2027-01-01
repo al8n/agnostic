@@ -417,6 +417,8 @@ pub(crate) struct NetState {
   pub(crate) udp_sockets: BTreeMap<u64, UdpState>,
   /// Per-host bind index: supports SO_REUSEPORT groups (`Vec<u64>` of socket IDs sharing `addr`).
   pub(crate) udp_bind_index: BTreeMap<(u64, SocketAddr), Vec<u64>>,
+  /// Directional `(src_host, dst_host)` serialization queue tail for rate-limited UDP datagrams.
+  pub(crate) udp_busy_until: BTreeMap<(u64, u64), Duration>,
   /// Tracks `(host_id, local_addr)` ephemeral allocations so ports are not reused while live.
   pub(crate) tcp_in_use: BTreeMap<(u64, SocketAddr), usize>,
   /// Seed-drawn system behaviour: whether unread bytes are lost on RST.
@@ -440,6 +442,7 @@ impl NetState {
       tcp_connects: BTreeMap::new(),
       udp_sockets: BTreeMap::new(),
       udp_bind_index: BTreeMap::new(),
+      udp_busy_until: BTreeMap::new(),
       tcp_in_use: BTreeMap::new(),
       rst_discards_unread,
       udp_hears_refused,
