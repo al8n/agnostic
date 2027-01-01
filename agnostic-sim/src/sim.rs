@@ -1,17 +1,16 @@
 use core::{
   future::Future,
-  pin::pin,
+  pin::{Pin, pin},
   task::{Context, Poll},
   time::Duration,
 };
 use std::{
-  cell::RefCell,
   collections::BTreeMap,
   env,
   fmt::Write as _,
   panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
   rc::Rc,
-  sync::{Condvar, Mutex},
+  sync::{Mutex, mpsc},
   thread,
 };
 
@@ -28,7 +27,7 @@ use crate::{
   udp::{handle_udp_deliver, handle_udp_refused},
   world::{
     BOOT, Due, Fault, MAIN, Note, Run, SCENARIO_HOST, Shared, Task, World, enter, leave, lock,
-    panic_message,
+    panic_message, try_current,
   },
 };
 
@@ -114,79 +113,20 @@ impl Sim {
 
   /// Used by `SimRuntime::block_on` outside of a run, where `fut` need not be `'static`.
   pub(crate) fn block_on_unboxed<F: Future>(self, fut: F) -> F::Output {
+    check_not_nested("block_on");
     let shared = Shared::new(&self.options, false);
     let run = Rc::new(Run::new(shared.clone(), &self.options));
     let _guard = LeaveGuard { run: run.clone() };
     enter(run.clone());
 
-    let mut fut = pin!(fut);
-    let main_waker = shared.waker(MAIN);
-    shared.wake(MAIN);
-
-    loop {
-      check_foreign(&run);
-      drain_host_actions(&run);
-      drain_cancels(&run);
-      process_due(&run);
-      drain_host_actions(&run);
-      check_foreign(&run);
-
-      if let Some(id) = shared.pick() {
-        let step_num = shared.with(|st| {
-          st.steps += 1;
-          st.note(Note::Pick(id));
-          st.steps
-        });
-        if step_num > self.options.max_steps {
-          fail(
-            &run,
-            id,
-            &format!("exceeded max_steps ({})", self.options.max_steps),
-          );
-        }
-        let elapsed = shared.with(|st| st.now.saturating_sub(BOOT));
-        if elapsed > self.options.max_time {
-          let waiting = list_waiting(&run, true);
-          fail(
-            &run,
-            id,
-            &format!(
-              "exceeded max_time ({:?}); waiting tasks: {waiting}",
-              self.options.max_time
-            ),
-          );
-        }
-
-        if id == MAIN {
-          let mut cx = Context::from_waker(&main_waker);
-          match catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx))) {
-            Ok(Poll::Ready(val)) => return val,
-            Ok(Poll::Pending) => {}
-            Err(payload) => {
-              fail(
-                &run,
-                MAIN,
-                &format!("scenario panicked: {}", panic_message(&*payload)),
-              );
-            }
-          }
-        } else {
-          poll_spawned(&run, id);
-        }
-
-        advance_step_clock(&shared);
-        continue;
-      }
-
-      if !jump_clock(&run, self.options.max_time, true) {
-        let waiting = list_waiting(&run, true);
-        fail(
-          &run,
-          MAIN,
-          &format!("run is stuck; waiting tasks: {waiting}"),
-        );
-      }
+    let mut output = None;
+    {
+      let main_fut = pin!(async {
+        output = Some(fut.await);
+      });
+      drive_loop(&run, &self.options, main_fut);
     }
+    output.expect("scenario future completed without producing output")
   }
 
   fn run_inner<F, Fut, T>(self, scenario: F, record: bool) -> (T, Report, TraceLog)
@@ -195,89 +135,125 @@ impl Sim {
     Fut: Future<Output = T> + 'static,
     T: 'static,
   {
+    check_not_nested("Sim::run");
     let shared = Shared::new(&self.options, record);
     let run = Rc::new(Run::new(shared.clone(), &self.options));
     let _guard = LeaveGuard { run: run.clone() };
     enter(run.clone());
 
-    let output: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
-    let output_slot = output.clone();
     let world = World {
       shared: shared.clone(),
     };
     let fut = scenario(world);
-    let main_waker = shared.waker(MAIN);
-    let main_fut = Box::pin(async move {
-      let val = fut.await;
-      *output_slot.borrow_mut() = Some(val);
-    });
-    run.tasks.borrow_mut().insert(
-      MAIN,
-      Task {
-        host_id: SCENARIO_HOST,
-        is_host_root: false,
-        future: Some(main_fut),
-        fail: None,
-        waker: main_waker,
-        kind: "scenario",
-      },
-    );
-    shared.wake(MAIN);
+    let mut output = None;
+    {
+      let main_fut = pin!(async {
+        output = Some(fut.await);
+      });
+      drive_loop(&run, &self.options, main_fut);
+    }
+    let val = output.expect("scenario future completed without producing output");
+    let (report, trace) = build_report(&shared);
+    (val, report, trace)
+  }
+}
 
-    loop {
-      check_foreign(&run);
-      drain_host_actions(&run);
-      drain_cancels(&run);
-      process_due(&run);
-      drain_host_actions(&run);
-      check_foreign(&run);
+pub(crate) fn check_not_nested(caller: &str) {
+  if let Some(run) = try_current() {
+    if run.in_closure.get() {
+      panic!(
+        "agnostic-sim: {caller} cannot run inside a spawn_blocking closure (design section 6: \
+         the simulator thread is occupied and cannot poll tasks; simulated threads come in part D)"
+      );
+    }
+    panic!("agnostic-sim: {caller} cannot be nested inside a running Sim::run");
+  }
+}
 
-      if let Some(val) = output.borrow_mut().take() {
-        let (report, trace) = build_report(&shared);
-        return (val, report, trace);
-      }
+fn drive_loop(run: &Rc<Run>, options: &Options, mut main_fut: Pin<&mut dyn Future<Output = ()>>) {
+  let shared = &run.shared;
+  let main_waker = shared.waker(MAIN);
+  shared.wake(MAIN);
 
-      if let Some(id) = shared.pick() {
-        let (step_num, elapsed) = shared.with(|st| {
-          st.steps += 1;
-          st.note(Note::Pick(id));
-          st.trace("pick");
-          (st.steps, st.now.saturating_sub(BOOT))
-        });
-        if step_num > self.options.max_steps {
-          fail(
-            &run,
-            id,
-            &format!("exceeded max_steps ({})", self.options.max_steps),
-          );
-        }
-        if elapsed > self.options.max_time {
-          let waiting = list_waiting(&run, false);
-          fail(
-            &run,
-            id,
-            &format!(
-              "exceeded max_time ({:?}); waiting tasks: {waiting}",
-              self.options.max_time
-            ),
-          );
-        }
+  loop {
+    check_foreign(run);
+    drain_host_actions(run);
+    drain_cancels(run);
+    process_due(run);
+    drain_host_actions(run);
+    check_foreign(run);
 
-        let host_id = poll_spawned(&run, id);
-        drain_host_actions(&run);
-        check_invariants(&run, host_id, id);
-        advance_step_clock(&shared);
-        continue;
-      }
-
-      if !jump_clock(&run, self.options.max_time, false) {
-        let waiting = list_waiting(&run, false);
+    if let Some(id) = shared.pick() {
+      let (step_num, elapsed) = shared.with(|st| {
+        st.steps += 1;
+        st.note(Note::Pick(id));
+        st.trace("pick");
+        (st.steps, st.now.saturating_sub(BOOT))
+      });
+      if step_num > options.max_steps {
         fail(
-          &run,
-          MAIN,
-          &format!("run is stuck; waiting tasks: {waiting}"),
+          run,
+          id,
+          &format!("exceeded max_steps ({})", options.max_steps),
         );
       }
+      if elapsed > options.max_time {
+        let waiting = list_waiting(run);
+        fail(
+          run,
+          id,
+          &format!(
+            "exceeded max_time ({:?}); waiting tasks: {waiting}",
+            options.max_time
+          ),
+        );
+      }
+
+      if id == MAIN {
+        let prev_host = run.current_host.replace(SCENARIO_HOST);
+        let mut cx = Context::from_waker(&main_waker);
+        let poll_res = catch_unwind(AssertUnwindSafe(|| main_fut.as_mut().poll(&mut cx)));
+        run.current_host.set(prev_host);
+        match poll_res {
+          Ok(Poll::Ready(())) => {
+            shared.retire_task(MAIN);
+            shared.with(|st| {
+              st.weights.remove(&MAIN);
+              st.task_hosts.remove(&MAIN);
+            });
+            drain_host_actions(run);
+            check_invariants(run, SCENARIO_HOST, MAIN);
+            return;
+          }
+          Ok(Poll::Pending) => {
+            drain_host_actions(run);
+            check_invariants(run, SCENARIO_HOST, MAIN);
+          }
+          Err(payload) => {
+            fail(
+              run,
+              MAIN,
+              &format!("scenario panicked: {}", panic_message(&*payload)),
+            );
+          }
+        }
+      } else {
+        let host_id = poll_spawned(run, id);
+        drain_host_actions(run);
+        check_invariants(run, host_id, id);
+      }
+
+      advance_step_clock(shared);
+      continue;
+    }
+
+    if !jump_clock(run, options.max_time) {
+      let waiting = list_waiting(run);
+      fail(
+        run,
+        MAIN,
+        &format!("run is stuck; waiting tasks: {waiting}"),
+      );
     }
   }
 }
@@ -306,16 +282,26 @@ impl Drop for LeaveGuard {
       run: self.run.clone(),
     };
     self.run.shared.close();
-    let tasks = std::mem::take(&mut *self.run.tasks.borrow_mut());
-    let closures = std::mem::take(&mut *self.run.closures.borrow_mut());
-    let finishing = std::mem::take(&mut *self.run.finishing.borrow_mut());
-    let programs = std::mem::take(&mut *self.run.host_programs.borrow_mut());
-    let invariants = std::mem::take(&mut *self.run.invariants.borrow_mut());
-    drop(tasks);
-    drop(closures);
-    drop(finishing);
-    drop(programs);
-    drop(invariants);
+    for _ in 0..1_000 {
+      let tasks = std::mem::take(&mut *self.run.tasks.borrow_mut());
+      let closures = std::mem::take(&mut *self.run.closures.borrow_mut());
+      let finishing = std::mem::take(&mut *self.run.finishing.borrow_mut());
+      let programs = std::mem::take(&mut *self.run.host_programs.borrow_mut());
+      let invariants = std::mem::take(&mut *self.run.invariants.borrow_mut());
+      if tasks.is_empty()
+        && closures.is_empty()
+        && finishing.is_empty()
+        && programs.is_empty()
+        && invariants.is_empty()
+      {
+        break;
+      }
+      drop(tasks);
+      drop(closures);
+      drop(finishing);
+      drop(programs);
+      drop(invariants);
+    }
   }
 }
 
@@ -942,7 +928,7 @@ fn advance_step_clock(shared: &Shared) {
   });
 }
 
-fn jump_clock(run: &Run, max_time: Duration, include_main: bool) -> bool {
+fn jump_clock(run: &Run, max_time: Duration) -> bool {
   let jumped = run.shared.with(|st| {
     let &(next_at, _) = st.due.keys().next()?;
     if next_at > st.now {
@@ -957,7 +943,7 @@ fn jump_clock(run: &Run, max_time: Duration, include_main: bool) -> bool {
     return false;
   };
   if elapsed > max_time {
-    let waiting = list_waiting(run, include_main);
+    let waiting = list_waiting(run);
     fail(
       run,
       MAIN,
@@ -967,11 +953,8 @@ fn jump_clock(run: &Run, max_time: Duration, include_main: bool) -> bool {
   true
 }
 
-fn list_waiting(run: &Run, include_main: bool) -> String {
-  let mut parts = Vec::new();
-  if include_main {
-    parts.push("task 0 (scenario)".to_owned());
-  }
+fn list_waiting(run: &Run) -> String {
+  let mut parts = vec!["task 0 (scenario) [host=scenario]".to_owned()];
   run.shared.with(|st| {
     for (&id, task) in run.tasks.borrow().iter() {
       let hname = host_name(st, task.host_id);
@@ -1154,36 +1137,54 @@ where
     .map(usize::from)
     .unwrap_or(1)
     .max(1);
-  let gate = (Mutex::new(0usize), Condvar::new());
   let failure: Mutex<Option<(u64, String)>> = Mutex::new(None);
   let scenario_ref = &scenario;
-  let gate_ref = &gate;
   let failure_ref = &failure;
 
   thread::scope(|s| {
-    let mut handles = Vec::new();
+    let (done_tx, done_rx) = mpsc::channel::<usize>();
+    let mut slots: Vec<Option<thread::ScopedJoinHandle<'_, ()>>> =
+      (0..limit).map(|_| None).collect();
+    let mut free: Vec<usize> = (0..limit).rev().collect();
+
     for offset in 0..total {
+      while let Ok(idx) = done_rx.try_recv() {
+        if let Some(h) = slots[idx].take() {
+          let _ = h.join();
+        }
+        free.push(idx);
+      }
       if lock(failure_ref).is_some() {
         break;
       }
+      let slot_idx = match free.pop() {
+        Some(idx) => idx,
+        None => {
+          let idx = done_rx.recv().expect("worker slot channel closed");
+          if let Some(h) = slots[idx].take() {
+            let _ = h.join();
+          }
+          if lock(failure_ref).is_some() {
+            break;
+          }
+          idx
+        }
+      };
+
       let seed = from.wrapping_add(offset);
-      {
-        let mut active = lock(&gate_ref.0);
-        while *active >= limit {
-          active = gate_ref
-            .1
-            .wait(active)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let tx = done_tx.clone();
+      slots[slot_idx] = Some(s.spawn(move || {
+        struct NotifyOnDrop {
+          tx: mpsc::Sender<usize>,
+          idx: usize,
         }
-        *active += 1;
-      }
-      handles.push(s.spawn(move || {
+        impl Drop for NotifyOnDrop {
+          fn drop(&mut self) {
+            let _ = self.tx.send(self.idx);
+          }
+        }
+        let _notify = NotifyOnDrop { tx, idx: slot_idx };
         let res = catch_unwind(AssertUnwindSafe(|| scenario_ref(seed)));
-        {
-          let mut active = lock(&gate_ref.0);
-          *active = active.saturating_sub(1);
-          gate_ref.1.notify_one();
-        }
         if let Err(payload) = res {
           let mut slot = lock(failure_ref);
           if slot.is_none() {
@@ -1192,7 +1193,8 @@ where
         }
       }));
     }
-    for handle in handles {
+    drop(done_tx);
+    for handle in slots.into_iter().flatten() {
       let _ = handle.join();
     }
   });

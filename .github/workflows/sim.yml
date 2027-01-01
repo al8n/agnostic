@@ -53,3 +53,11 @@ jobs:
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
       - run: cargo clippy -p agnostic-sim --all-features --all-targets
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal --no-self-update && rustup default 1.88.0
+      - run: cargo check -p agnostic-sim --all-features --all-targets

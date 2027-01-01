@@ -61,7 +61,8 @@ impl Default for Plan {
 }
 
 impl Plan {
-  /// A healthy link: 0.1 to 0.3 ms one-way delay, 64 KiB stream buffer, 1500 B MTU, and no faults.
+  /// A healthy link: 0.1 to 0.3 ms one-way delay, 64 KiB stream buffer, 65,535 B MTU, and no
+  /// faults.
   pub fn new() -> Self {
     Self {
       delay: Duration::from_micros(100)..Duration::from_micros(300),
