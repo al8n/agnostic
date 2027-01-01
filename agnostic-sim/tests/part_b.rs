@@ -1,4 +1,7 @@
-use core::{future::poll_fn, time::Duration};
+use core::{
+  future::{Future, poll_fn},
+  time::Duration,
+};
 use std::{
   io::{self, IoSlice},
   net::{Ipv4Addr, Shutdown, SocketAddr},
@@ -928,4 +931,373 @@ fn planted_mistake_timeout_measured_before_connect_found_within_1000_seeds() {
     caught.is_some(),
     "wrong timeout anchor before connect must be caught within 1,000 seeds"
   );
+}
+
+// --- 5. Stream line model invariants (round A) ---
+
+#[test]
+fn tcp_octets_and_end_written_and_dropped_while_down_arrive_after_heal() {
+  Sim::new(Options::new(601)).run(|world| async move {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let mut c = c.unwrap();
+    let (mut s, _) = s.unwrap();
+
+    world.set_plan(Plan::new().with_down(true));
+    c.write_all(b"after-heal").await.unwrap();
+    drop(c);
+
+    SimRuntime::sleep(Duration::from_secs(2)).await;
+    world.heal();
+
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, b"after-heal");
+  });
+}
+
+#[test]
+fn tcp_partition_intercepts_in_flight_piece_until_heal() {
+  Sim::new(Options::new(602)).run(|world| async move {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let mut c = c.unwrap();
+    let (mut s, _) = s.unwrap();
+
+    world.set_plan(Plan::new().with_delay(Duration::from_secs(1)..Duration::from_secs(2)));
+    c.write_all(b"in-flight").await.unwrap();
+    SimRuntime::sleep(Duration::from_millis(100)).await;
+    world.set_plan(Plan::new().with_down(true));
+
+    SimRuntime::sleep(Duration::from_secs(4)).await;
+    let mut buf = [0u8; 9];
+    assert!(
+      SimRuntime::timeout(Duration::from_millis(20), s.read(&mut buf))
+        .await
+        .is_err(),
+      "in-flight piece must not arrive while link is down"
+    );
+
+    world.heal();
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"in-flight");
+  });
+}
+
+#[test]
+fn tcp_write_timeout_never_delivers_clean_eof_after_losing_octets() {
+  Sim::new(Options::new(603)).run(|world| async move {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let mut c = c.unwrap();
+    let (mut s, _) = s.unwrap();
+
+    world.set_plan(Plan::new().with_down(true));
+    c.write_all(b"lost-bytes").await.unwrap();
+    loop {
+      SimRuntime::sleep(Duration::from_secs(10)).await;
+      match c.write(b"x").await {
+        Ok(_) => {}
+        Err(e) => {
+          assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+          break;
+        }
+      }
+    }
+
+    world.heal();
+    drop(c);
+
+    let mut buf = [0u8; 8];
+    let read_res = SimRuntime::timeout(Duration::from_secs(2), s.read(&mut buf)).await;
+    assert!(
+      read_res.is_err(),
+      "peer must never read clean EOF after sender timed out with lost bytes; got {read_res:?}"
+    );
+  });
+}
+
+#[test]
+fn tcp_write_to_closed_peer_does_not_overtake_peers_in_flight_octets() {
+  for seed in 0..32u64 {
+    Sim::new(Options::new(seed)).run(|world| async move {
+      let a_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let a_done2 = a_done.clone();
+      let a = world.host("a", move || {
+        let a_done2 = a_done2.clone();
+        async move {
+          let ln = SimTcpListener::bind("0.0.0.0:8104").await.unwrap();
+          let (mut s, _) = ln.accept().await.unwrap();
+          SimRuntime::sleep(Duration::from_millis(20)).await;
+          s.write_all(b"final-answer").await.unwrap();
+          drop(s);
+          a_done2.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+      });
+      let a_addr = SocketAddr::new(a.address(), 8104);
+
+      let b_res = std::sync::Arc::new(std::sync::Mutex::new(None));
+      let b_res2 = b_res.clone();
+      let b = world.host("b", move || {
+        let b_res2 = b_res2.clone();
+        async move {
+          SimRuntime::sleep(Duration::from_millis(5)).await;
+          let mut c = SimTcpStream::connect(a_addr).await.unwrap();
+          // Wait until A has written and dropped while A->B has 1s delay.
+          SimRuntime::sleep(Duration::from_millis(30)).await;
+          // B writes into the fast B->A direction (1 ms); A is Gone so RST travels on slow A->B.
+          c.write_all(b"late").await.unwrap();
+          let mut got = [0u8; 12];
+          let first = c.read_exact(&mut got).await.map(|()| got);
+          let mut tail = [0u8; 4];
+          let second = c.read(&mut tail).await.map_err(|e| e.kind());
+          *b_res2.lock().unwrap() = Some((first.ok(), second));
+        }
+      });
+
+      SimRuntime::sleep(Duration::from_millis(10)).await;
+      world.set_plan_between(
+        &a,
+        &b,
+        Plan::new().with_delay(Duration::from_secs(1)..Duration::from_millis(1002)),
+      );
+      world.set_plan_between(
+        &b,
+        &a,
+        Plan::new().with_delay(Duration::from_millis(1)..Duration::from_millis(2)),
+      );
+
+      a.ended().await;
+      b.ended().await;
+      assert!(a_done.load(std::sync::atomic::Ordering::SeqCst));
+      let (first, second) = b_res.lock().unwrap().take().unwrap();
+      assert_eq!(
+        first.as_deref(),
+        Some(&b"final-answer"[..]),
+        "seed {seed}: peer's in-flight octets must arrive before synthetic reset"
+      );
+      assert!(
+        matches!(second, Ok(0) | Err(io::ErrorKind::ConnectionReset)),
+        "seed {seed}: unexpected post-data result: {second:?}"
+      );
+    });
+  }
+}
+
+#[test]
+fn tcp_write_to_powered_off_host_times_out_and_after_start_resets() {
+  // 1. Writing while remote host has no power times out.
+  Sim::new(Options::new(605)).run(|world| async move {
+    let srv = world.host("srv", || async {
+      let ln = SimTcpListener::bind("0.0.0.0:8105").await.unwrap();
+      let (_s, _) = ln.accept().await.unwrap();
+      SimRuntime::sleep(Duration::from_secs(3600)).await;
+    });
+    let srv_addr = SocketAddr::new(srv.address(), 8105);
+    let err_out = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let err_c = err_out.clone();
+    let cli = world.host("cli", move || {
+      let err_c = err_c.clone();
+      async move {
+        SimRuntime::sleep(Duration::from_millis(5)).await;
+        let mut c = SimTcpStream::connect(srv_addr).await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(30)).await;
+        c.write_all(b"into-dark").await.unwrap();
+        loop {
+          SimRuntime::sleep(Duration::from_secs(10)).await;
+          if let Err(e) = c.write(b"x").await {
+            *err_c.lock().unwrap() = Some(e.kind());
+            break;
+          }
+        }
+      }
+    });
+
+    SimRuntime::sleep(Duration::from_millis(20)).await;
+    srv.cut_power();
+    cli.ended().await;
+    assert_eq!(*err_out.lock().unwrap(), Some(io::ErrorKind::TimedOut));
+    assert!(world.living().is_empty());
+  });
+
+  // 2. Writing after the powered-off host starts again receives ConnectionReset.
+  Sim::new(Options::new(606)).run(|world| async move {
+    let srv = world.host("srv", || async {
+      let ln = SimTcpListener::bind("0.0.0.0:8106").await.unwrap();
+      let (_s, _) = ln.accept().await.unwrap();
+      SimRuntime::sleep(Duration::from_secs(3600)).await;
+    });
+    let srv_addr = SocketAddr::new(srv.address(), 8106);
+    let err_out = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let err_c = err_out.clone();
+    let cli = world.host("cli", move || {
+      let err_c = err_c.clone();
+      async move {
+        SimRuntime::sleep(Duration::from_millis(5)).await;
+        let mut c = SimTcpStream::connect(srv_addr).await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(60)).await;
+        let _ = c.write(b"after-restart").await;
+        SimRuntime::sleep(Duration::from_millis(20)).await;
+        let err = c.write(b"more").await.unwrap_err();
+        *err_c.lock().unwrap() = Some(err.kind());
+      }
+    });
+
+    SimRuntime::sleep(Duration::from_millis(20)).await;
+    srv.cut_power();
+    SimRuntime::sleep(Duration::from_millis(20)).await;
+    srv.start();
+    cli.ended().await;
+    srv.kill();
+    srv.ended().await;
+    assert_eq!(
+      *err_out.lock().unwrap(),
+      Some(io::ErrorKind::ConnectionReset)
+    );
+    assert!(world.living().is_empty());
+  });
+}
+
+#[test]
+fn tcp_drop_with_unread_while_down_loses_reset_and_later_write_resets() {
+  Sim::new(Options::new(607)).run(|world| async move {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let mut c = c.unwrap();
+    let (s, _) = s.unwrap();
+
+    c.write_all(b"unread").await.unwrap();
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+
+    world.set_plan(Plan::new().with_down(true));
+    drop(s);
+    world.heal();
+
+    // A peer that only reads never hears of the lost reset even after the line heals.
+    let mut buf = [0u8; 8];
+    assert!(
+      SimRuntime::timeout(Duration::from_secs(5), c.read(&mut buf))
+        .await
+        .is_err(),
+      "lost reset must not reach a passive reader after heal"
+    );
+
+    // Writing to the gone peer elicits a reset.
+    c.write_all(b"probe").await.unwrap();
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+    let err = c.write(b"again").await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+  });
+}
+
+#[test]
+fn tcp_plan_with_larger_buffer_wakes_blocked_writer() {
+  Sim::new(Options::new(608)).run(|world| async move {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let mut c = c.unwrap();
+    let (mut s, _) = s.unwrap();
+
+    world.set_plan(Plan::new().with_buffer(1));
+    c.write_all(b"a").await.unwrap();
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+
+    let wrote_second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w2 = wrote_second.clone();
+    let writer = SimRuntime::spawn(async move {
+      c.write_all(b"b").await.unwrap();
+      w2.store(true, std::sync::atomic::Ordering::SeqCst);
+      c.shutdown(Shutdown::Write).unwrap();
+    });
+
+    SimRuntime::sleep(Duration::from_millis(50)).await;
+    assert!(
+      !wrote_second.load(std::sync::atomic::Ordering::SeqCst),
+      "writer must block while 1-byte buffer is full"
+    );
+
+    world.set_plan(Plan::new().with_buffer(1024));
+    SimRuntime::timeout(Duration::from_secs(1), writer)
+      .await
+      .expect("enlarging buffer must wake blocked writer")
+      .unwrap();
+
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, b"ab");
+  });
+}
+
+#[test]
+fn tcp_dropped_completed_connect_closes_peer_and_leaves_nothing_living() {
+  Sim::new(Options::new(609)).run(|world| async move {
+    let srv_got_eof = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let srv_eof2 = srv_got_eof.clone();
+    let srv = world.host("srv", move || {
+      let srv_eof2 = srv_eof2.clone();
+      async move {
+        let ln = SimTcpListener::bind("0.0.0.0:8109").await.unwrap();
+        let (mut s, _) = ln.accept().await.unwrap();
+        let mut out = Vec::new();
+        let n = s.read_to_end(&mut out).await.unwrap();
+        srv_eof2.store(n == 0, std::sync::atomic::Ordering::SeqCst);
+      }
+    });
+    let srv_addr = SocketAddr::new(srv.address(), 8109);
+
+    let cli = world.host("cli", move || async move {
+      SimRuntime::sleep(Duration::from_millis(5)).await;
+      let mut fut = Box::pin(SimTcpStream::connect(srv_addr));
+      // Poll once to initiate the handshake, then wait until it completes and drop without repolling.
+      let mut polled = false;
+      poll_fn(|cx| {
+        if !polled {
+          polled = true;
+          assert!(fut.as_mut().poll(cx).is_pending());
+        }
+        core::task::Poll::Ready(())
+      })
+      .await;
+      SimRuntime::sleep(Duration::from_millis(20)).await;
+      drop(fut);
+    });
+
+    cli.ended().await;
+    srv.ended().await;
+    assert!(
+      srv_got_eof.load(std::sync::atomic::Ordering::SeqCst),
+      "accepted peer must observe clean EOF when completed connect future is dropped"
+    );
+    assert_eq!(world.living(), Vec::new());
+  });
+}
+
+#[test]
+fn tcp_dropping_read_half_alone_does_not_reset_peer() {
+  Sim::new(Options::new(610)).run(|_| async {
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let c = c.unwrap();
+    let (mut s, _) = s.unwrap();
+
+    let (rh, mut wh) = c.into_split();
+    drop(rh);
+
+    // Server continues writing while client holds write half; must not get reset.
+    s.write_all(b"still-alive").await.unwrap();
+    SimRuntime::sleep(Duration::from_millis(10)).await;
+    s.write_all(b"more-bytes").await.unwrap();
+
+    wh.write_all(b"reply").await.unwrap();
+    drop(wh);
+    let mut got = Vec::new();
+    s.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"reply");
+  });
 }
