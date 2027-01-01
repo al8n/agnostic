@@ -104,6 +104,19 @@ fn run_canonical(seed: u64) -> u64 {
 }
 
 #[test]
+fn three_seeds_match_digests_txt() {
+  let golden = parse_golden_digests();
+  for seed in 0..3u64 {
+    let d = run_canonical(seed);
+    assert_eq!(
+      d, golden[seed as usize],
+      "seed {seed} digest drifted from digests.txt (got {d:#018x}, expected {:#018x})",
+      golden[seed as usize]
+    );
+  }
+}
+
+#[test]
 fn twenty_seeds_same_in_process_and_across_two_processes() {
   if env::var_os(CHILD_ENV).is_some() {
     for seed in 0..SEED_COUNT {
@@ -123,12 +136,20 @@ fn twenty_seeds_same_in_process_and_across_two_processes() {
       d1, d2,
       "same seed {seed} differed across two runs in one process"
     );
-    assert_eq!(
-      d1, golden[seed as usize],
-      "seed {seed} digest drifted from digests.txt (got {d1:#018x}, expected {:#018x})",
-      golden[seed as usize]
-    );
     parent_digests.push(d1);
+  }
+  for seed in 0..SEED_COUNT {
+    let d1 = parent_digests[seed as usize];
+    if d1 != golden[seed as usize] {
+      for (i, d) in parent_digests.iter().enumerate() {
+        eprintln!("{i} {d:#018x}");
+      }
+      assert_eq!(
+        d1, golden[seed as usize],
+        "seed {seed} digest drifted from digests.txt (got {d1:#018x}, expected {:#018x})",
+        golden[seed as usize]
+      );
+    }
   }
 
   // Also verify `same()` itself on a multi-task scenario.

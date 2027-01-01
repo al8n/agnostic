@@ -37,13 +37,15 @@ fn design_section_1_scenario_hosts_kill_restart_dns_heal_and_living() {
 
   async fn ask<N: Net>(addr: &str) {
     loop {
-      if let Ok(mut s) = N::TcpStream::connect(addr).await
-        && s.write_all(b"ping").await.is_ok()
-      {
+      let attempt = async {
+        let mut s = N::TcpStream::connect(addr).await.ok()?;
+        s.write_all(b"ping").await.ok()?;
         let mut out = [0u8; 4];
-        if s.read_exact(&mut out).await.is_ok() && &out == b"ping" {
-          return;
-        }
+        s.read_exact(&mut out).await.ok()?;
+        (&out == b"ping").then_some(())
+      };
+      if let Ok(Some(())) = N::Runtime::timeout(Duration::from_secs(5), attempt).await {
+        return;
       }
       N::Runtime::sleep(Duration::from_millis(50)).await;
     }
@@ -579,7 +581,7 @@ fn dead_host_drop_cannot_write_spawn_or_bind_on_kill_or_cut_power() {
           SimRuntime::spawn_after(Duration::from_millis(1), async move {
             a_ran.store(true, Ordering::SeqCst);
           });
-          let mut bind_fut = Box::pin(SimTcpListener::bind("0.0.0.0:9399"));
+          let mut bind_fut = std::pin::pin!(SimTcpListener::bind("0.0.0.0:9399"));
           let _ = bind_fut.as_mut().poll(&mut cx);
         }
       }

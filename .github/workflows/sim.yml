@@ -17,6 +17,12 @@ on:
       - "agnostic-lite/**"
       - "agnostic-net/**"
   workflow_dispatch:
+    inputs:
+      bench:
+        description: Run the ignored 1M steps/s throughput measurement once
+        required: false
+        type: boolean
+        default: false
 
 env:
   CARGO_INCREMENTAL: 0
@@ -61,3 +67,32 @@ jobs:
       - name: Install Rust 1.88.0
         run: rustup toolchain install 1.88.0 --profile minimal --no-self-update && rustup default 1.88.0
       - run: cargo check -p agnostic-sim --all-features --all-targets
+
+  miri:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [i686-unknown-linux-gnu, s390x-unknown-linux-gnu]
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install nightly with Miri
+        run: |
+          rustup toolchain install nightly --component miri,rust-src --profile minimal --no-self-update
+          rustup default nightly
+      - name: Run 3-seed digest and group-hash tests under Miri (${{ matrix.target }})
+        run: |
+          cargo +nightly miri test --target ${{ matrix.target }} -p agnostic-sim --lib udp_sender_hash_and_member_table_are_width_independent -- --exact --nocapture
+          cargo +nightly miri test --target ${{ matrix.target }} -p agnostic-sim --test digests three_seeds_match_digests_txt -- --exact --nocapture
+
+  throughput:
+    if: github.event_name == 'workflow_dispatch' && inputs.bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Measure 1M steps/s throughput in release mode
+        run: cargo test --release -p agnostic-sim --test part_a one_million_steps_throughput -- --exact --ignored --nocapture
