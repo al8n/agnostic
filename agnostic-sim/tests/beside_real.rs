@@ -1013,16 +1013,17 @@ fn beside_real_29_udp_connected_to_closed_port_covers_refused_and_silent() {
 
 #[test]
 fn beside_real_30_tcp_drop_read_half_keeps_write_open() {
-  async fn prog<N: Net>() -> Vec<u8> {
+  async fn prog<N: Net>() -> (bool, Vec<u8>) {
     let ln = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = ln.local_addr().unwrap();
     let srv = N::Runtime::spawn(async move {
       let (mut s, _) = ln.accept().await.unwrap();
-      s.write_all(b"ignored-by-peer").await.unwrap();
-      s.flush().await.unwrap();
-      let mut got = Vec::new();
-      s.read_to_end(&mut got).await.unwrap();
-      got
+      N::Runtime::sleep(Duration::from_millis(15)).await;
+      let write_ok = s.write_all(b"ignored-by-peer").await.is_ok();
+      let _ = s.flush().await;
+      let mut got = [0u8; 10];
+      s.read_exact(&mut got).await.unwrap();
+      (write_ok, got.to_vec())
     });
 
     let c = N::TcpStream::connect(addr).await.unwrap();
@@ -1030,8 +1031,10 @@ fn beside_real_30_tcp_drop_read_half_keeps_write_open() {
     drop(rh);
     N::Runtime::sleep(Duration::from_millis(30)).await;
     wh.write_all(b"still-here").await.unwrap();
+    wh.flush().await.unwrap();
+    let res = srv.await.unwrap();
     drop(wh);
-    srv.await.unwrap()
+    res
   }
 
   let sim = run_sim_outcomes(prog::<SimNet>);
@@ -1046,7 +1049,17 @@ fn beside_real_30_tcp_drop_read_half_keeps_write_open() {
 
 #[test]
 fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
-  async fn prog<N: Net>() -> (bool, Vec<u8>) {
+  #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+  enum ShutReadOutcome {
+    KeptWrite {
+      write_ok: bool,
+      read_zero: bool,
+      reply: Vec<u8>,
+    },
+    Reset,
+  }
+
+  async fn prog<N: Net>() -> ShutReadOutcome {
     let ln = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = ln.local_addr().unwrap();
     let srv = N::Runtime::spawn(async move {
@@ -1055,19 +1068,47 @@ fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
       let write_ok = s.write_all(b"after-shut-read").await.is_ok();
       let _ = s.flush().await;
       let mut reply = Vec::new();
-      s.read_to_end(&mut reply).await.unwrap();
-      (write_ok, reply)
+      match s.read_to_end(&mut reply).await {
+        Ok(_) => Ok((write_ok, reply)),
+        Err(e) if is_reset_like(e.kind()) => Err(()),
+        Err(e) => panic!("unexpected server read error after shutdown(Read): {e:?}"),
+      }
     });
 
     let mut c = N::TcpStream::connect(addr).await.unwrap();
     c.shutdown(Shutdown::Read).unwrap();
     N::Runtime::sleep(Duration::from_millis(40)).await;
-    c.write_all(b"client-still-writes").await.unwrap();
-    c.shutdown(Shutdown::Write).unwrap();
-    srv.await.unwrap()
+    let mut z = [0u8; 8];
+    let read_zero = match c.read(&mut z).await {
+      Ok(0) => true,
+      Ok(_) => false,
+      Err(e) if is_reset_like(e.kind()) => {
+        let _ = srv.await.unwrap();
+        return ShutReadOutcome::Reset;
+      }
+      Err(e) => panic!("unexpected client read error after shutdown(Read): {e:?}"),
+    };
+    if let Err(e) = c.write_all(b"client-still-writes").await {
+      assert!(
+        is_reset_like(e.kind()),
+        "unexpected client write error after shutdown(Read): {e:?}"
+      );
+      let _ = srv.await.unwrap();
+      return ShutReadOutcome::Reset;
+    }
+    let _ = c.shutdown(Shutdown::Write);
+    match srv.await.unwrap() {
+      Ok((write_ok, reply)) => ShutReadOutcome::KeptWrite {
+        write_ok,
+        read_zero,
+        reply,
+      },
+      Err(()) => ShutReadOutcome::Reset,
+    }
   }
 
   let sim = run_sim_outcomes(prog::<SimNet>);
+  #[cfg(not(windows))]
   assert_beside_real(
     "tcp_shutdown_read_and_octets",
     run_tokio(prog::<TokioNet>),
@@ -1075,6 +1116,23 @@ fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
     &sim,
     &[],
   );
+  // Winsock2 resets the TCP connection when peer data arrives after `shutdown(SD_RECEIVE)`,
+  // whereas POSIX (and the simulator's section 5 contract) discards arriving octets without RST.
+  #[cfg(windows)]
+  {
+    let expected = ShutReadOutcome::KeptWrite {
+      write_ok: true,
+      read_zero: true,
+      reply: b"client-still-writes".to_vec(),
+    };
+    assert_eq!(sim, BTreeSet::from([expected.clone()]));
+    for real in [run_tokio(prog::<TokioNet>), run_smol(prog::<SmolNet>)] {
+      assert!(
+        real == expected || real == ShutReadOutcome::Reset,
+        "unexpected Windows shutdown(Read) outcome: {real:?}"
+      );
+    }
+  }
 }
 
 #[test]
