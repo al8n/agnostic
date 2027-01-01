@@ -794,6 +794,243 @@ fn panic_outside_poll_prints_seed_note_on_stderr() {
   }
 }
 
+// --- Letter F: SimSleep::reset, Duration::MAX, bounded seeds, nested Sim::run, drop drain ---
+
+#[test]
+fn sleep_reset_rearms_timer_with_saved_waker_without_repoll() {
+  use agnostic_lite::time::AsyncLocalSleep;
+
+  struct ResetWithoutRepoll {
+    sleep: Pin<Box<agnostic_sim::SimSleep>>,
+    phase: u8,
+  }
+
+  impl Future for ResetWithoutRepoll {
+    type Output = Duration;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      match self.phase {
+        0 => {
+          // Arm sleep for 10s, then immediately reset it to +2ms without polling it again.
+          assert!(self.sleep.as_mut().poll(cx).is_pending());
+          let target = SimInstant::now() + Duration::from_millis(2);
+          self.sleep.as_mut().reset(target);
+          self.phase = 1;
+          Poll::Pending
+        }
+        1 => {
+          // Woken directly by the reset timer!
+          assert!(self.sleep.as_mut().poll(cx).is_ready());
+          Poll::Ready(SimInstant::now().elapsed())
+        }
+        _ => unreachable!(),
+      }
+    }
+  }
+
+  let (_, rep) = Sim::new(Options::new(801)).run(|world| async move {
+    let before = world.elapsed();
+    let sleep = Box::pin(SimRuntime::sleep(Duration::from_secs(10)));
+    let _ = ResetWithoutRepoll { sleep, phase: 0 }.await;
+    let took = world.elapsed() - before;
+    assert!(
+      took < Duration::from_secs(1),
+      "reset sleep must fire around 2ms, not 10s (took {took:?})"
+    );
+  });
+  assert!(rep.steps() > 0);
+
+  // Also test resetting to an already-passed deadline without repolling.
+  struct ResetToPast {
+    sleep: Pin<Box<agnostic_sim::SimSleep>>,
+    phase: u8,
+  }
+
+  impl Future for ResetToPast {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+      match self.phase {
+        0 => {
+          assert!(self.sleep.as_mut().poll(cx).is_pending());
+          let past = SimInstant::now() - Duration::from_millis(1);
+          self.sleep.as_mut().reset(past);
+          self.phase = 1;
+          Poll::Pending
+        }
+        1 => {
+          assert!(self.sleep.as_mut().poll(cx).is_ready());
+          Poll::Ready(())
+        }
+        _ => unreachable!(),
+      }
+    }
+  }
+
+  Sim::new(Options::new(802)).run(|_| async {
+    let sleep = Box::pin(SimRuntime::sleep(Duration::from_secs(10)));
+    ResetToPast { sleep, phase: 0 }.await;
+  });
+}
+
+#[test]
+fn duration_max_waits_forever_for_timers_while_instant_add_still_panics() {
+  use agnostic_lite::{AfterHandle, AsyncAfterSpawner, time::AsyncLocalDelay};
+  use futures_util::future::{Either, select};
+
+  Sim::new(Options::new(810)).run(|_| async {
+    // 1. sleep(Duration::MAX) waits without panicking.
+    let s_max = Box::pin(SimRuntime::sleep(Duration::MAX));
+    let s_short = Box::pin(SimRuntime::sleep(Duration::from_millis(5)));
+    assert!(matches!(select(s_max, s_short).await, Either::Right(_)));
+
+    // 2. timeout(Duration::MAX, ...) completes cleanly.
+    let val = SimRuntime::timeout(Duration::MAX, async {
+      SimRuntime::sleep(Duration::from_millis(2)).await;
+      42u32
+    })
+    .await
+    .expect("Duration::MAX timeout must not expire");
+    assert_eq!(val, 42);
+
+    // 3. delay(Duration::MAX, ...) and delay.reset(Duration::MAX) do not panic.
+    let mut d = Box::pin(SimRuntime::delay(Duration::MAX, async { 7u32 }));
+    assert!(matches!(
+      select(
+        d.as_mut(),
+        Box::pin(SimRuntime::sleep(Duration::from_millis(1)))
+      )
+      .await,
+      Either::Right(_)
+    ));
+    d.as_mut().reset(Duration::MAX);
+    d.abort();
+    assert!(d.await.is_err());
+
+    // 4. interval(Duration::MAX) and interval.reset(Duration::MAX) do not panic.
+    let mut iv = SimRuntime::interval(Duration::MAX);
+    assert!(matches!(
+      select(
+        Box::pin(iv.next()),
+        Box::pin(SimRuntime::sleep(Duration::from_millis(1)))
+      )
+      .await,
+      Either::Right(_)
+    ));
+    iv.reset(Duration::MAX);
+
+    // 5. spawn_after(Duration::MAX, ...) and handle.reset(Duration::MAX) do not panic.
+    let h = SimRuntime::spawn_after(Duration::MAX, async { 9u32 });
+    h.reset(Duration::MAX);
+    assert!(h.cancel().await.is_none());
+
+    // 6. SimInstant + Duration::MAX still panics on overflow.
+    let overflow = catch_unwind(|| {
+      let _ = SimInstant::now() + Duration::MAX;
+    });
+    assert!(overflow.is_err(), "SimInstant + Duration::MAX must panic");
+  });
+}
+
+#[test]
+fn nested_sim_run_panics_and_preserves_outer_run() {
+  Sim::new(Options::new(820)).run(|world| async move {
+    let err = catch_unwind(|| {
+      Sim::new(Options::new(1)).run(|_| async {});
+    })
+    .expect_err("nested Sim::run must panic");
+    let msg = panic_str(err);
+    assert!(msg.contains("cannot be nested"), "got: {msg}");
+
+    // Outer run must still be intact after catching the nested Sim::run panic.
+    let t0 = world.elapsed();
+    SimRuntime::sleep(Duration::from_millis(5)).await;
+    assert!(world.elapsed() >= t0 + Duration::from_millis(5));
+
+    // Sim::run inside a spawn_blocking closure must also panic cleanly.
+    let blocking_err = SimRuntime::spawn_blocking(|| {
+      let err = catch_unwind(|| {
+        Sim::new(Options::new(2)).run(|_| async {});
+      })
+      .expect_err("Sim::run inside spawn_blocking must panic");
+      panic_str(err)
+    })
+    .await
+    .unwrap();
+    assert!(
+      blocking_err.contains("spawn_blocking"),
+      "got: {blocking_err}"
+    );
+  });
+}
+
+#[test]
+fn teardown_drains_tasks_spawned_by_drop_before_leaving_thread() {
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let dropped_outer = dropped.clone();
+
+  Sim::new(Options::new(830)).run(move |_| async move {
+    struct SpawnsOnDrop {
+      remaining: usize,
+      counter: Arc<AtomicUsize>,
+    }
+    impl Drop for SpawnsOnDrop {
+      fn drop(&mut self) {
+        // Must still have a live current run when dropped during teardown!
+        let _ = SimInstant::now();
+        self.counter.fetch_add(1, Ordering::SeqCst);
+        if self.remaining > 0 {
+          let next = SpawnsOnDrop {
+            remaining: self.remaining - 1,
+            counter: self.counter.clone(),
+          };
+          SimRuntime::spawn(async move {
+            let _hold = next;
+            core::future::pending::<()>().await
+          })
+          .detach();
+        }
+      }
+    }
+
+    let trigger = SpawnsOnDrop {
+      remaining: 3,
+      counter: dropped_outer,
+    };
+    SimRuntime::spawn(async move {
+      let _hold = trigger;
+      core::future::pending::<()>().await
+    })
+    .detach();
+  });
+
+  assert_eq!(
+    dropped.load(Ordering::SeqCst),
+    4,
+    "teardown must drain chained tasks spawned in Drop before leaving the thread"
+  );
+}
+
+#[test]
+fn seeds_reaps_threads_incrementally_and_block_on_drives_unboxed_futures() {
+  let ran = Arc::new(AtomicUsize::new(0));
+  let ran_ref = ran.clone();
+  seeds(128, move |seed| {
+    Sim::new(Options::new(seed)).run(|_| async {
+      SimRuntime::sleep(Duration::from_micros(10)).await;
+    });
+    ran_ref.fetch_add(1, Ordering::SeqCst);
+  });
+  assert_eq!(ran.load(Ordering::SeqCst), 128);
+
+  let mut local = 0usize;
+  SimRuntime::block_on(async {
+    SimRuntime::sleep(Duration::from_millis(1)).await;
+    local = 99;
+  });
+  assert_eq!(local, 99);
+}
+
 fn panic_str(payload: Box<dyn std::any::Any + Send>) -> String {
   if let Some(s) = payload.downcast_ref::<&str>() {
     (*s).to_owned()
