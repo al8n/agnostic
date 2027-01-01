@@ -368,6 +368,7 @@ impl JoinErrorFactory for crate::spawner::handle::JoinError {
 struct SlotInner<O> {
   outcome: Option<Result<O, Canceled>>,
   closed: bool,
+  handle_dropped: bool,
   waker: Option<Waker>,
 }
 
@@ -409,8 +410,13 @@ impl<O, E: JoinErrorFactory> Future for SlotHandle<O, E> {
 #[cfg(any(feature = "smol", feature = "wasm", test))]
 impl<O, E> Drop for SlotHandle<O, E> {
   fn drop(&mut self) {
-    let waker = lock(&self.inner).waker.take();
+    let (waker, outcome) = {
+      let mut inner = lock(&self.inner);
+      inner.handle_dropped = true;
+      (inner.waker.take(), inner.outcome.take())
+    };
     drop(waker);
+    drop(outcome);
   }
 }
 
@@ -462,15 +468,20 @@ where
       Poll::Ready(out) => {
         this.task.set(None);
         this.guard.delivered = true;
-        let waker = {
+        let (waker, unclaimed) = {
           let mut inner = lock(&this.guard.slot);
-          inner.outcome = Some(out);
           inner.closed = true;
-          inner.waker.take()
+          if inner.handle_dropped {
+            (inner.waker.take(), Some(out))
+          } else {
+            inner.outcome = Some(out);
+            (inner.waker.take(), None)
+          }
         };
         if let Some(w) = waker {
           w.wake();
         }
+        drop(unclaimed);
         Poll::Ready(())
       }
       Poll::Pending => Poll::Pending,
@@ -505,6 +516,7 @@ where
   let slot = Arc::new(Mutex::new(SlotInner {
     outcome: None,
     closed: false,
+    handle_dropped: false,
     waker: None,
   }));
   let handle = SlotHandle {
