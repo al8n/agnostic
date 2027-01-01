@@ -476,3 +476,595 @@ where
   };
   (AfterCore::new(control, handle), slot_task)
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use core::{
+    cell::Cell,
+    ops::{Add, AddAssign, Sub, SubAssign},
+  };
+  use std::{
+    sync::{
+      OnceLock,
+      atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::Wake,
+    time::Instant as StdInstant,
+  };
+
+  use crate::time::AsyncLocalSleep;
+
+  thread_local! {
+    static FAKE_NOW: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+  }
+
+  fn fake_now() -> FakeInstant {
+    FakeInstant(FAKE_NOW.with(Cell::get))
+  }
+
+  fn set_fake_now(d: Duration) {
+    FAKE_NOW.with(|c| c.set(d));
+  }
+
+  fn advance_fake(d: Duration) {
+    FAKE_NOW.with(|c| c.set(c.get().saturating_add(d)));
+  }
+
+  fn std_base() -> StdInstant {
+    static BASE: OnceLock<StdInstant> = OnceLock::new();
+    *BASE.get_or_init(StdInstant::now)
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+  struct FakeInstant(Duration);
+
+  impl From<StdInstant> for FakeInstant {
+    fn from(i: StdInstant) -> Self {
+      Self(i.saturating_duration_since(std_base()))
+    }
+  }
+
+  impl From<FakeInstant> for StdInstant {
+    fn from(i: FakeInstant) -> Self {
+      std_base() + i.0
+    }
+  }
+
+  impl Add<Duration> for FakeInstant {
+    type Output = Self;
+    fn add(self, rhs: Duration) -> Self {
+      Self(self.0.checked_add(rhs).expect("FakeInstant overflow"))
+    }
+  }
+
+  impl AddAssign<Duration> for FakeInstant {
+    fn add_assign(&mut self, rhs: Duration) {
+      *self = *self + rhs;
+    }
+  }
+
+  impl Sub<FakeInstant> for FakeInstant {
+    type Output = Duration;
+    fn sub(self, rhs: FakeInstant) -> Duration {
+      self.0.saturating_sub(rhs.0)
+    }
+  }
+
+  impl Sub<Duration> for FakeInstant {
+    type Output = Self;
+    fn sub(self, rhs: Duration) -> Self {
+      Self(self.0.saturating_sub(rhs))
+    }
+  }
+
+  impl SubAssign<Duration> for FakeInstant {
+    fn sub_assign(&mut self, rhs: Duration) {
+      *self = *self - rhs;
+    }
+  }
+
+  impl Instant for FakeInstant {
+    fn now() -> Self {
+      fake_now()
+    }
+    fn elapsed(&self) -> Duration {
+      fake_now().0.saturating_sub(self.0)
+    }
+    fn checked_add(&self, duration: Duration) -> Option<Self> {
+      // Cap below Duration::MAX so reset(Duration::MAX) always produces None even at t=0.
+      if duration == Duration::MAX {
+        return None;
+      }
+      self.0.checked_add(duration).map(Self)
+    }
+    fn checked_sub(&self, duration: Duration) -> Option<Self> {
+      self.0.checked_sub(duration).map(Self)
+    }
+    fn checked_duration_since(&self, earlier: Self) -> Option<Duration> {
+      self.0.checked_sub(earlier.0)
+    }
+  }
+
+  struct FakeSleep {
+    deadline: FakeInstant,
+  }
+
+  impl Future for FakeSleep {
+    type Output = FakeInstant;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<FakeInstant> {
+      if fake_now() >= self.deadline {
+        Poll::Ready(self.deadline)
+      } else {
+        Poll::Pending
+      }
+    }
+  }
+
+  impl AsyncLocalSleep for FakeSleep {
+    type Instant = FakeInstant;
+    fn reset(mut self: Pin<&mut Self>, deadline: FakeInstant) {
+      self.deadline = deadline;
+    }
+  }
+
+  impl AsyncLocalSleepExt for FakeSleep {
+    fn sleep_local(after: Duration) -> Self {
+      Self {
+        deadline: fake_now() + after,
+      }
+    }
+    fn sleep_local_until(deadline: FakeInstant) -> Self {
+      Self { deadline }
+    }
+  }
+
+  impl JoinErrorFactory for () {
+    fn join_error() -> Self {}
+  }
+
+  struct CountWaker(AtomicUsize);
+  impl CountWaker {
+    fn new() -> Arc<Self> {
+      Arc::new(Self(AtomicUsize::new(0)))
+    }
+    fn count(&self) -> usize {
+      self.0.load(Ordering::SeqCst)
+    }
+  }
+  impl Wake for CountWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  /// Controlled user future that can stay pending, complete with a value, or invoke an on-poll
+  /// hook (to exercise races inside `fut.poll()`).
+  struct ControlledFut {
+    ready: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+    on_poll: Option<Box<dyn FnMut() + Send>>,
+    value: u32,
+  }
+
+  impl Drop for ControlledFut {
+    fn drop(&mut self) {
+      self.dropped.store(true, Ordering::SeqCst);
+    }
+  }
+
+  impl Future for ControlledFut {
+    type Output = u32;
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<u32> {
+      self.started.store(true, Ordering::SeqCst);
+      if let Some(hook) = self.on_poll.as_mut() {
+        hook();
+      }
+      if self.ready.load(Ordering::SeqCst) {
+        Poll::Ready(self.value)
+      } else {
+        Poll::Pending
+      }
+    }
+  }
+
+  #[test]
+  fn manual_reset_before_expiry_wins_atomically_over_stale_sleep_wake() {
+    set_fake_now(Duration::ZERO);
+    let started = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(true));
+    let fut = ControlledFut {
+      ready,
+      started: Arc::clone(&started),
+      dropped,
+      on_poll: None,
+      value: 11,
+    };
+
+    let start = fake_now();
+    let (handle, task) = new_slot::<_, FakeSleep, _, ()>(
+      start,
+      start.checked_add(Duration::from_secs(1)),
+      fut,
+      fake_now,
+    );
+    let mut task = std::pin::pin!(task);
+    let w = CountWaker::new();
+    let waker = Waker::from(Arc::clone(&w));
+    let mut cx = Context::from_waker(&waker);
+
+    // Poll at t=0: arms sleep to t=1s.
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    assert!(!started.load(Ordering::SeqCst));
+
+    // At t=0.8s, reset to 10s (before the 1s sleep expires).
+    set_fake_now(Duration::from_millis(800));
+    handle.reset(Duration::from_secs(10));
+    assert!(w.count() >= 1);
+
+    // Task does not resume until t=1.1s (past the stale 1s deadline!):
+    // under the single lock it must observe deadline = 10s > 1.1s and stay Waiting.
+    set_fake_now(Duration::from_millis(1_100));
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    assert!(!started.load(Ordering::SeqCst));
+    assert!(!handle.is_expired());
+    assert!(!handle.is_finished());
+
+    // At t=10s it expires and completes.
+    set_fake_now(Duration::from_secs(10));
+    assert!(task.as_mut().poll(&mut cx).is_ready());
+    assert!(started.load(Ordering::SeqCst));
+    assert!(handle.is_expired());
+    assert!(handle.is_finished());
+    let mut h = std::pin::pin!(handle);
+    assert_eq!(h.as_mut().poll_join(&mut cx), Poll::Ready(Ok(11)));
+  }
+
+  #[test]
+  fn manual_cancel_loses_race_to_completion_and_returns_value() {
+    set_fake_now(Duration::ZERO);
+    let started = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(true));
+
+    let start = fake_now();
+    let control = AfterControl::new(start, Some(start));
+    let control_in_poll = Arc::clone(&control);
+    let fut = ControlledFut {
+      ready,
+      started,
+      dropped,
+      // Simulate `cancel()` arriving concurrently while `fut.poll()` is finishing with Ready(42).
+      on_poll: Some(Box::new(move || {
+        control_in_poll.request_stop(Stop::Cancel);
+      })),
+      value: 42,
+    };
+
+    let task = AfterTask::<_, FakeSleep, _>::new(Arc::clone(&control), fut, fake_now);
+    let slot = Arc::new(Mutex::new(SlotInner {
+      outcome: None,
+      closed: false,
+      waker: None,
+    }));
+    let handle = AfterCore::new(
+      control,
+      SlotHandle::<u32, ()> {
+        inner: Arc::clone(&slot),
+        _err: core::marker::PhantomData,
+      },
+    );
+    let mut task = std::pin::pin!(SlotTask {
+      task: Some(task),
+      guard: SlotGuard {
+        slot,
+        delivered: false,
+      },
+    });
+    let w = CountWaker::new();
+    let waker = Waker::from(w);
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(task.as_mut().poll(&mut cx).is_ready());
+    let mut cancel_fut = std::pin::pin!(handle.cancel());
+    match cancel_fut.as_mut().poll(&mut cx) {
+      Poll::Ready(Some(Ok(42))) => {}
+      other => panic!("expected Some(Ok(42)) when completion wins race, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn manual_detach_cancel_abort_duration_max_and_running_resets() {
+    set_fake_now(Duration::ZERO);
+
+    // 1. Reset + detach preserves new deadline.
+    let started = Arc::new(AtomicBool::new(false));
+    let start = fake_now();
+    let (handle, task) = new_slot::<_, FakeSleep, _, ()>(
+      start,
+      start.checked_add(Duration::from_secs(1)),
+      ControlledFut {
+        ready: Arc::new(AtomicBool::new(true)),
+        started: Arc::clone(&started),
+        dropped: Arc::new(AtomicBool::new(false)),
+        on_poll: None,
+        value: 1,
+      },
+      fake_now,
+    );
+    let mut task = std::pin::pin!(task);
+    let w = CountWaker::new();
+    let waker = Waker::from(Arc::clone(&w));
+    let mut cx = Context::from_waker(&waker);
+    handle.reset(Duration::from_secs(5));
+    drop(handle);
+    set_fake_now(Duration::from_secs(2));
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    assert!(!started.load(Ordering::SeqCst));
+    set_fake_now(Duration::from_secs(5));
+    assert!(task.as_mut().poll(&mut cx).is_ready());
+    assert!(started.load(Ordering::SeqCst));
+
+    // 2. Duration::MAX waits forever, then cancel ends it cleanly.
+    set_fake_now(Duration::ZERO);
+    let started2 = Arc::new(AtomicBool::new(false));
+    let start2 = fake_now();
+    let (handle2, task2) = new_slot::<_, FakeSleep, _, ()>(
+      start2,
+      start2.checked_add(Duration::from_secs(1)),
+      ControlledFut {
+        ready: Arc::new(AtomicBool::new(true)),
+        started: Arc::clone(&started2),
+        dropped: Arc::new(AtomicBool::new(false)),
+        on_poll: None,
+        value: 2,
+      },
+      fake_now,
+    );
+    let mut task2 = std::pin::pin!(task2);
+    assert!(task2.as_mut().poll(&mut cx).is_pending());
+    handle2.reset(Duration::MAX);
+    set_fake_now(Duration::from_secs(1_000_000));
+    assert!(task2.as_mut().poll(&mut cx).is_pending());
+    assert!(!started2.load(Ordering::SeqCst));
+    assert!(!handle2.is_expired());
+    assert!(!handle2.is_finished());
+
+    let mut cancel2 = std::pin::pin!(handle2.cancel());
+    assert!(cancel2.as_mut().poll(&mut cx).is_pending());
+    assert!(task2.as_mut().poll(&mut cx).is_ready());
+    assert!(matches!(cancel2.as_mut().poll(&mut cx), Poll::Ready(None)));
+    assert!(!started2.load(Ordering::SeqCst));
+
+    // 3. Repeated resets while Running are ignored and abort stops before next poll.
+    set_fake_now(Duration::ZERO);
+    let ready3 = Arc::new(AtomicBool::new(false));
+    let dropped3 = Arc::new(AtomicBool::new(false));
+    let start3 = fake_now();
+    let (handle3, task3) = new_slot::<_, FakeSleep, _, ()>(
+      start3,
+      Some(start3),
+      ControlledFut {
+        ready: ready3,
+        started: Arc::new(AtomicBool::new(false)),
+        dropped: Arc::clone(&dropped3),
+        on_poll: None,
+        value: 3,
+      },
+      fake_now,
+    );
+    let mut task3 = std::pin::pin!(task3);
+    assert!(task3.as_mut().poll(&mut cx).is_pending());
+    assert!(handle3.is_expired());
+    for i in 0..500u64 {
+      handle3.reset(Duration::from_millis(i));
+    }
+    handle3.abort();
+    assert!(task3.as_mut().poll(&mut cx).is_ready());
+    assert!(dropped3.load(Ordering::SeqCst));
+  }
+
+  /// Ten-line reference model checked against random sequences of reset, cancel, abort, detach,
+  /// time advance, task polls, and user-future completion.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  struct Model {
+    start: Duration,
+    deadline: Option<Duration>,
+    phase: Phase,
+    expired: bool,
+    stopped: bool,
+    value_ready: bool,
+    outcome: Option<Option<u32>>,
+  }
+
+  impl Model {
+    fn reset(&mut self, d: Duration) {
+      if self.phase == Phase::Waiting && !self.stopped {
+        self.deadline = (d != Duration::MAX)
+          .then(|| self.start.checked_add(d))
+          .flatten();
+      }
+    }
+    fn stop(&mut self) {
+      if self.phase != Phase::Done {
+        self.stopped = true;
+      }
+    }
+    fn poll(&mut self, now: Duration) {
+      if self.phase == Phase::Done {
+        return;
+      }
+      if self.stopped {
+        self.phase = Phase::Done;
+        self.outcome = Some(None);
+        return;
+      }
+      if self.phase == Phase::Waiting && self.deadline.is_some_and(|d| d <= now) {
+        self.phase = Phase::Running;
+        self.expired = true;
+      }
+      if self.phase == Phase::Running && self.value_ready {
+        self.phase = Phase::Done;
+        self.outcome = Some(Some(77));
+      }
+    }
+  }
+
+  #[test]
+  fn randomized_sequences_match_ten_line_model() {
+    for seed in 0..500u64 {
+      let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+      let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+      };
+
+      set_fake_now(Duration::ZERO);
+      let init_ms = (next_u64() % 20) * 10;
+      let init_dur = Duration::from_millis(init_ms);
+      let ready = Arc::new(AtomicBool::new(false));
+      let started = Arc::new(AtomicBool::new(false));
+      let dropped = Arc::new(AtomicBool::new(false));
+      let start = fake_now();
+
+      let (handle, task) = new_slot::<_, FakeSleep, _, ()>(
+        start,
+        start.checked_add(init_dur),
+        ControlledFut {
+          ready: Arc::clone(&ready),
+          started: Arc::clone(&started),
+          dropped: Arc::clone(&dropped),
+          on_poll: None,
+          value: 77,
+        },
+        fake_now,
+      );
+      let control = Arc::clone(&handle.control);
+      let mut handle = Some(handle);
+      type CancelFut = Pin<Box<dyn Future<Output = Option<Result<u32, AfterHandleError<()>>>>>>;
+      let mut cancel_fut: Option<CancelFut> = None;
+      let mut task = std::pin::pin!(task);
+      let mut task_done = false;
+      let w = CountWaker::new();
+      let waker = Waker::from(w);
+      let mut cx = Context::from_waker(&waker);
+
+      let mut model = Model {
+        start: Duration::ZERO,
+        deadline: Some(init_dur),
+        phase: Phase::Waiting,
+        expired: false,
+        stopped: false,
+        value_ready: false,
+        outcome: None,
+      };
+
+      for _ in 0..60 {
+        match next_u64() % 8 {
+          0 => {
+            // Reset to a finite duration relative to start.
+            let d = Duration::from_millis((next_u64() % 30) * 10);
+            if let Some(h) = handle.as_ref() {
+              h.reset(d);
+              model.reset(d);
+            }
+          }
+          1 => {
+            // Reset to Duration::MAX.
+            if let Some(h) = handle.as_ref() {
+              h.reset(Duration::MAX);
+              model.reset(Duration::MAX);
+            }
+          }
+          2 => {
+            // Cancel (consumes handle).
+            if let Some(h) = handle.take() {
+              let mut cf = Box::pin(h.cancel());
+              let _ = cf.as_mut().poll(&mut cx);
+              cancel_fut = Some(cf);
+              model.stop();
+            }
+          }
+          3 => {
+            // Abort (consumes handle).
+            if let Some(h) = handle.take() {
+              h.abort();
+              model.stop();
+            }
+          }
+          4 => {
+            // Detach / drop handle (changes nothing in model).
+            handle.take();
+          }
+          5 => {
+            // Advance fake clock.
+            let dt = Duration::from_millis((next_u64() % 15) * 10);
+            advance_fake(dt);
+          }
+          6 => {
+            // Make user future ready.
+            ready.store(true, Ordering::SeqCst);
+            model.value_ready = true;
+          }
+          _ => {
+            // Poll the task.
+            if !task_done {
+              if task.as_mut().poll(&mut cx).is_ready() {
+                task_done = true;
+              }
+              model.poll(fake_now().0);
+            }
+          }
+        }
+
+        assert_eq!(control.is_expired(), model.expired, "seed {seed}: expired");
+        assert_eq!(
+          control.is_finished(),
+          model.phase == Phase::Done,
+          "seed {seed}: finished"
+        );
+        assert_eq!(
+          started.load(Ordering::SeqCst),
+          model.expired,
+          "seed {seed}: started"
+        );
+        if model.phase == Phase::Done {
+          assert!(dropped.load(Ordering::SeqCst), "seed {seed}: dropped");
+        }
+      }
+
+      // Finish driving if stopped or deadline finite & ready, and verify cancel outcome matches.
+      if !task_done && (model.stopped || (model.phase == Phase::Running && model.value_ready)) {
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+        task_done = true;
+        model.poll(fake_now().0);
+      }
+      if task_done {
+        if let Some(cf) = cancel_fut.as_mut() {
+          let got = match cf.as_mut().poll(&mut cx) {
+            Poll::Ready(Some(Ok(v))) => Some(v),
+            Poll::Ready(None) => None,
+            other => panic!("seed {seed}: unexpected cancel outcome {other:?}"),
+          };
+          assert_eq!(Some(got), model.outcome, "seed {seed}: cancel outcome");
+        }
+        if let Some(h) = handle.as_mut() {
+          let mut h = Pin::new(h);
+          let got = match h.as_mut().poll_join(&mut cx) {
+            Poll::Ready(Ok(v)) => Some(v),
+            Poll::Ready(Err(AfterHandleError::Canceled)) => None,
+            other => panic!("seed {seed}: unexpected join outcome {other:?}"),
+          };
+          assert_eq!(Some(got), model.outcome, "seed {seed}: join outcome");
+        }
+      }
+    }
+  }
+}
