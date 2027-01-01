@@ -927,9 +927,8 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
     );
     let plan_fwd = st.net.plan_for(client_addr.ip(), target.ip());
     let plan_rev = st.net.plan_for(target.ip(), client_addr.ip());
-    let target_dark = host_unreachable(st, target.ip());
-    let delay = if plan_fwd.down || plan_rev.down || target_dark {
-      st.count("connect timed out (link down)");
+    let is_cut = line_cut_between(st, client_addr.ip(), target.ip(), None);
+    let delay = if is_cut {
       st.net.draw_connect_timeout()
     } else {
       st.net
@@ -962,10 +961,23 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
   impl Drop for ConnectGuard {
     fn drop(&mut self) {
       if !self.done {
-        let old = self
-          .shared
-          .with(|st| st.net.tcp_connects.remove(&self.attempt_id));
+        let (old, wakers) = self.shared.with(|st| {
+          let mut wakers = Vec::new();
+          let old = st.net.tcp_connects.remove(&self.attempt_id);
+          if let Some(ConnectOutcome {
+            result: Some(Ok(stream_id)),
+            ..
+          }) = &old
+          {
+            if let Some(s) = st.net.tcp_streams.get_mut(stream_id) {
+              s.ends[0].handles = s.ends[0].handles.saturating_sub(1);
+            }
+            let_go(st, *stream_id, 0, LetGo::Drop, &mut wakers);
+          }
+          (old, wakers)
+        });
         drop(old);
+        wake_all(wakers);
       }
     }
   }
@@ -1004,7 +1016,8 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
   let old = shared.with(|st| st.net.tcp_connects.remove(&attempt_id));
   drop(old);
   Ok(SimTcpStream {
-    id: stream_id,
+    stream: stream_id,
+    side: 0,
     shared: shared.clone(),
     closed_handle: false,
   })
@@ -1012,24 +1025,24 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
 
 fn poll_read_id(
   shared: &Arc<Shared>,
-  id: u64,
+  stream: u64,
+  side: usize,
   cx: &mut Context<'_>,
   buf: &mut [u8],
   peek: bool,
 ) -> Poll<io::Result<usize>> {
-  let (poll, wakers, old_waker) = shared.with(|st| {
+  let other = 1 - side;
+  let (poll, wakers, old_waker, again) = shared.with(|st| {
     let mut wakers = Vec::new();
-    let Some((read_open, peer_reset, timed_out, peer_fin, read_len, local_ip, peer_ip, peer_id)) =
-      st.net.tcp_endpoints.get(&id).map(|ep| {
+    let Some((reading, state, arrived_len, ended, local_ip, peer_ip)) =
+      st.net.tcp_streams.get(&stream).map(|s| {
         (
-          ep.read_open,
-          ep.peer_reset,
-          ep.timed_out,
-          ep.peer_fin,
-          ep.read_buf.len(),
-          ep.local_addr.ip(),
-          ep.peer_addr.ip(),
-          ep.peer_id,
+          s.ends[side].reading,
+          s.ends[side].is,
+          s.lines[other].arrived.len(),
+          s.lines[other].ended,
+          s.ends[side].address.ip(),
+          s.ends[other].address.ip(),
         )
       })
     else {
@@ -1040,122 +1053,11 @@ fn poll_read_id(
         ))),
         wakers,
         None,
+        false,
       );
     };
 
-    if !read_open {
-      return (Poll::Ready(Ok(0)), wakers, None);
-    }
-
-    if peer_reset && (read_len == 0 || st.net.rst_discards_unread) {
-      if st.net.rst_discards_unread
-        && let Some(ep) = st.net.tcp_endpoints.get_mut(&id)
-      {
-        ep.read_buf.clear();
-      }
-      return (
-        Poll::Ready(Err(io::Error::new(
-          io::ErrorKind::ConnectionReset,
-          "connection reset by peer",
-        ))),
-        wakers,
-        None,
-      );
-    }
-
-    if timed_out && read_len == 0 {
-      return (
-        Poll::Ready(Err(io::Error::new(
-          io::ErrorKind::TimedOut,
-          "connection timed out",
-        ))),
-        wakers,
-        None,
-      );
-    }
-
-    if read_len > 0 {
-      let plan_rev = st.net.plan_for(peer_ip, local_ip);
-      if plan_rev.cuts && !peek && st.net.link_rng.below(4) == 0 {
-        st.count("tcp read cut (Pending)");
-        cx.waker().wake_by_ref();
-        return (Poll::Pending, wakers, None);
-      }
-
-      if buf.is_empty() {
-        return (Poll::Ready(Ok(0)), wakers, None);
-      }
-
-      let mut want = buf.len().min(read_len);
-      if plan_rev.cuts && !peek && want > 1 {
-        want = 1 + (st.net.link_rng.below(want as u64) as usize);
-        st.count("tcp short read");
-      }
-
-      let ep = st.net.tcp_endpoints.get_mut(&id).unwrap();
-      if peek {
-        for (dst, &src) in buf[..want].iter_mut().zip(ep.read_buf.iter().take(want)) {
-          *dst = src;
-        }
-      } else {
-        for dst in &mut buf[..want] {
-          *dst = ep.read_buf.pop_front().unwrap();
-        }
-        if let Some(pid) = peer_id
-          && let Some(peer) = st.net.tcp_endpoints.get_mut(&pid)
-          && let Some(w) = peer.write_waker.take()
-        {
-          wakers.push(w);
-        }
-        st.digest.feed(b'R', want as u64);
-      }
-      return (Poll::Ready(Ok(want)), wakers, None);
-    }
-
-    if peer_fin {
-      return (Poll::Ready(Ok(0)), wakers, None);
-    }
-
-    let old = st
-      .net
-      .tcp_endpoints
-      .get_mut(&id)
-      .unwrap()
-      .read_waker
-      .replace(cx.waker().clone());
-    (Poll::Pending, wakers, old)
-  });
-  drop(old_waker);
-  wake_all(wakers);
-  poll
-}
-
-fn poll_write_vectored_id(
-  shared: &Arc<Shared>,
-  id: u64,
-  cx: &mut Context<'_>,
-  bufs: &[io::IoSlice<'_>],
-) -> Poll<io::Result<usize>> {
-  let total: usize = bufs.iter().map(|b| b.len()).sum();
-  if total == 0 {
-    return poll_write_id(shared, id, cx, &[]);
-  }
-  let mut joined = Vec::with_capacity(total);
-  for b in bufs {
-    joined.extend_from_slice(b);
-  }
-  poll_write_id(shared, id, cx, &joined)
-}
-
-fn poll_write_id(
-  shared: &Arc<Shared>,
-  id: u64,
-  cx: &mut Context<'_>,
-  buf: &[u8],
-) -> Poll<io::Result<usize>> {
-  let (poll, wakers, old_waker) = shared.with(|st| {
-    let mut wakers = Vec::new();
-    let Some(ep) = st.net.tcp_endpoints.get_mut(&id) else {
+    if matches!(state, Is::Gone | Is::Forgotten) {
       return (
         Poll::Ready(Err(io::Error::new(
           io::ErrorKind::NotConnected,
@@ -1163,31 +1065,172 @@ fn poll_write_id(
         ))),
         wakers,
         None,
+        false,
       );
-    };
-
-    if ep.peer_reset {
-      let kind = if ep.reset_error_delivered {
-        io::ErrorKind::BrokenPipe
-      } else {
-        ep.reset_error_delivered = true;
-        io::ErrorKind::ConnectionReset
-      };
-      return (Poll::Ready(Err(io::Error::from(kind))), wakers, None);
     }
 
-    if ep.timed_out {
+    if !reading {
+      return (Poll::Ready(Ok(0)), wakers, None, false);
+    }
+
+    if arrived_len == 0 {
+      match state {
+        Is::Reset { .. } => {
+          return (
+            Poll::Ready(Err(io::Error::new(
+              io::ErrorKind::ConnectionReset,
+              "connection reset by peer",
+            ))),
+            wakers,
+            None,
+            false,
+          );
+        }
+        Is::TimedOut => {
+          return (
+            Poll::Ready(Err(io::Error::new(
+              io::ErrorKind::TimedOut,
+              "connection timed out",
+            ))),
+            wakers,
+            None,
+            false,
+          );
+        }
+        Is::Open => {}
+        Is::Gone | Is::Forgotten => unreachable!(),
+      }
+    }
+
+    if arrived_len > 0 {
+      let plan_rev = st.net.plan_for(peer_ip, local_ip);
+      if plan_rev.cuts && !peek && st.net.link_rng.below(4) == 0 {
+        st.count("tcp read cut (Pending)");
+        return (Poll::Pending, wakers, None, true);
+      }
+
+      if buf.is_empty() {
+        return (Poll::Ready(Ok(0)), wakers, None, false);
+      }
+
+      let max_want = buf.len().min(arrived_len);
+      let mut want = max_want;
+      if plan_rev.cuts && !peek && max_want > 1 {
+        want = 1 + (st.net.link_rng.below(max_want as u64) as usize);
+        if want < max_want {
+          st.count("tcp short read");
+        }
+      }
+
+      let ln = &mut st.net.tcp_streams.get_mut(&stream).unwrap().lines[other];
+      if peek {
+        for (dst, &src) in buf[..want].iter_mut().zip(ln.arrived.iter().take(want)) {
+          *dst = src;
+        }
+      } else {
+        for dst in &mut buf[..want] {
+          *dst = ln.arrived.pop_front().unwrap();
+        }
+        if let Some(w) = ln.write_waker.take() {
+          wakers.push(w);
+        }
+        st.digest.feed(b'R', want as u64);
+      }
+      return (Poll::Ready(Ok(want)), wakers, None, false);
+    }
+
+    if ended {
+      return (Poll::Ready(Ok(0)), wakers, None, false);
+    }
+
+    let old = st.net.tcp_streams.get_mut(&stream).unwrap().lines[other]
+      .read_waker
+      .replace(cx.waker().clone());
+    (Poll::Pending, wakers, old, false)
+  });
+  drop(old_waker);
+  wake_all(wakers);
+  if again {
+    cx.waker().wake_by_ref();
+  }
+  poll
+}
+
+fn poll_write_vectored_id(
+  shared: &Arc<Shared>,
+  stream: u64,
+  side: usize,
+  cx: &mut Context<'_>,
+  bufs: &[io::IoSlice<'_>],
+) -> Poll<io::Result<usize>> {
+  let total: usize = bufs.iter().map(|b| b.len()).sum();
+  if total == 0 {
+    return poll_write_id(shared, stream, side, cx, &[]);
+  }
+  let mut joined = Vec::with_capacity(total);
+  for b in bufs {
+    joined.extend_from_slice(b);
+  }
+  poll_write_id(shared, stream, side, cx, &joined)
+}
+
+fn poll_write_id(
+  shared: &Arc<Shared>,
+  stream: u64,
+  side: usize,
+  cx: &mut Context<'_>,
+  buf: &[u8],
+) -> Poll<io::Result<usize>> {
+  let (poll, wakers, old_waker, again) = shared.with(|st| {
+    let wakers = Vec::new();
+    let Some(s) = st.net.tcp_streams.get_mut(&stream) else {
       return (
         Poll::Ready(Err(io::Error::new(
-          io::ErrorKind::TimedOut,
-          "connection timed out",
+          io::ErrorKind::NotConnected,
+          "stream closed",
         ))),
         wakers,
         None,
+        false,
       );
+    };
+
+    match s.ends[side].is {
+      Is::Reset { told } => {
+        let kind = if told {
+          io::ErrorKind::BrokenPipe
+        } else {
+          s.ends[side].is = Is::Reset { told: true };
+          io::ErrorKind::ConnectionReset
+        };
+        return (Poll::Ready(Err(io::Error::from(kind))), wakers, None, false);
+      }
+      Is::TimedOut => {
+        return (
+          Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "connection timed out",
+          ))),
+          wakers,
+          None,
+          false,
+        );
+      }
+      Is::Gone | Is::Forgotten => {
+        return (
+          Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "stream closed",
+          ))),
+          wakers,
+          None,
+          false,
+        );
+      }
+      Is::Open => {}
     }
 
-    if !ep.write_open {
+    if !s.ends[side].writing {
       return (
         Poll::Ready(Err(io::Error::new(
           io::ErrorKind::BrokenPipe,
@@ -1195,376 +1238,638 @@ fn poll_write_id(
         ))),
         wakers,
         None,
+        false,
       );
     }
 
     if buf.is_empty() {
-      return (Poll::Ready(Ok(0)), wakers, None);
+      return (Poll::Ready(Ok(0)), wakers, None, false);
     }
 
-    let local_ip = ep.local_addr.ip();
-    let peer_ip = ep.peer_addr.ip();
-    let peer_id = ep.peer_id;
-    let in_flight = ep.in_flight_out;
+    let local_ip = s.ends[side].address.ip();
+    let peer_ip = s.ends[1 - side].address.ip();
     let plan = st.net.plan_for(local_ip, peer_ip);
-
-    let peer_queued = peer_id
-      .and_then(|pid| st.net.tcp_endpoints.get(&pid))
-      .map_or(0, |p| p.read_buf.len());
-    let avail = plan
-      .buffer
-      .saturating_sub(peer_queued.saturating_add(in_flight));
-    if avail == 0 {
-      let old = st
-        .net
-        .tcp_endpoints
-        .get_mut(&id)
-        .and_then(|e| e.write_waker.replace(cx.waker().clone()));
-      return (Poll::Pending, wakers, old);
+    let room = line_room(
+      &st.net.tcp_streams.get(&stream).unwrap().lines[side],
+      plan.buffer,
+    );
+    if room == 0 {
+      let old = st.net.tcp_streams.get_mut(&stream).unwrap().lines[side]
+        .write_waker
+        .replace(cx.waker().clone());
+      return (Poll::Pending, wakers, old, false);
     }
 
     if plan.cuts && st.net.link_rng.below(4) == 0 {
       st.count("tcp write cut (Pending)");
-      cx.waker().wake_by_ref();
-      return (Poll::Pending, wakers, None);
+      return (Poll::Pending, wakers, None, true);
     }
 
-    let mut take = buf.len().min(avail);
-    if plan.cuts && take > 1 {
-      take = 1 + (st.net.link_rng.below(take as u64) as usize);
-      st.count("tcp short write");
+    let max_take = buf.len().min(room);
+    let mut take = max_take;
+    if plan.cuts && max_take > 1 {
+      take = 1 + (st.net.link_rng.below(max_take as u64) as usize);
+      if take < max_take {
+        st.count("tcp short write");
+      }
     }
 
     let piece = buf[..take].to_vec();
     st.digest.feed(b'W', take as u64);
     st.digest.bytes(&piece);
 
-    // Mid-stream spurious reset from the link plan.
+    // Mid-stream spurious reset from the link plan goes through `send` on one line or both.
     if plan.resets_ppm > 0 && st.net.link_rng.below(1_000_000) < u64::from(plan.resets_ppm) {
-      st.count("tcp link reset");
-      let tell_both = st.net.link_rng.below(2) == 1;
-      if let Some(pid) = peer_id {
-        schedule_segment_locked(st, id, pid, TcpSegment::Reset, 0);
+      let which = st.net.link_rng.below(3);
+      let mut sent_any = false;
+      if which == 0 || which == 2 {
+        sent_any |= send(st, stream, side, What::Reset);
       }
-      if tell_both {
-        if let Some(e) = st.net.tcp_endpoints.get_mut(&id) {
-          e.peer_reset = true;
-          e.reset_error_delivered = true;
-          if let Some(w) = e.read_waker.take() {
-            wakers.push(w);
-          }
-        }
-        return (
-          Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::ConnectionReset,
-            "connection reset on link",
-          ))),
-          wakers,
-          None,
-        );
+      if which == 1 || which == 2 {
+        sent_any |= send(st, stream, 1 - side, What::Reset);
       }
-      return (Poll::Ready(Ok(take)), wakers, None);
+      if sent_any {
+        st.count("tcp link reset");
+      }
+      return (Poll::Ready(Ok(take)), wakers, None, false);
     }
 
-    if let Some(pid) = peer_id {
-      if plan.down {
-        let now = st.now;
-        let schedule_timeout = if let Some(e) = st.net.tcp_endpoints.get_mut(&id) {
-          e.in_flight_out = e.in_flight_out.saturating_add(take);
-          e.held_while_down.push(TcpSegment::Data(piece));
-          if e.write_stuck_since.is_none() {
-            e.write_stuck_since = Some(now);
-            Some((now, e.down_timeout))
-          } else {
-            None
-          }
-        } else {
-          None
-        };
-        if let Some((stuck_since, timeout)) = schedule_timeout {
-          let key = (now.saturating_add(timeout), st.next_id());
-          st.due.insert(
-            key,
-            Due::Net(NetEvent::TcpDownTimeout {
-              endpoint_id: id,
-              stuck_since,
-            }),
-          );
-        }
-      } else {
-        if let Some(e) = st.net.tcp_endpoints.get_mut(&id) {
-          e.in_flight_out = e.in_flight_out.saturating_add(take);
-        }
-        schedule_segment_locked(st, id, pid, TcpSegment::Data(piece), take);
-      }
-    } else {
-      // Peer already gone: if the remote host is powered off (cut_power) or the link is down,
-      // nobody answers; once it restarts (or on normal close), a reset arrives one RTT later.
-      let peer_dark = host_unreachable(st, peer_ip);
-      let plan_rev_down = st.net.plan_for(peer_ip, local_ip).down;
-      if !peer_dark && !plan.down && !plan_rev_down {
-        let rtt = st.net.draw_delay(&plan).saturating_mul(2);
-        let at = st.now.saturating_add(rtt);
-        let key = (at, st.next_id());
-        st.due.insert(
-          key,
-          Due::Net(NetEvent::TcpDeliver {
-            src_id: 0,
-            dst_id: id,
-            segment: TcpSegment::Reset,
-            wire_len: 0,
-          }),
-        );
-      }
-    }
-
-    (Poll::Ready(Ok(take)), wakers, None)
+    let _ = send(st, stream, side, What::Octets(piece));
+    (Poll::Ready(Ok(take)), wakers, None, false)
   });
   drop(old_waker);
   wake_all(wakers);
+  if again {
+    cx.waker().wake_by_ref();
+  }
   poll
 }
 
-pub(crate) fn schedule_segment_locked(
-  st: &mut State,
-  src_id: u64,
-  dst_id: u64,
-  segment: TcpSegment,
-  wire_len: usize,
-) {
-  let Some((local_ip, peer_ip, mut busy, last_arrival)) =
-    st.net.tcp_endpoints.get(&src_id).map(|e| {
-      (
-        e.local_addr.ip(),
-        e.peer_addr.ip(),
-        e.send_busy_until,
-        e.last_send_arrival,
-      )
+/// How an application or host lets go of one end of a TCP stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LetGo {
+  /// Normal drop of the last handle (or dropped completed `connect` / listener queue).
+  Drop,
+  /// Process killed via `Host::kill`.
+  Kill,
+  /// Sudden power loss via `Host::cut_power`.
+  Power,
+}
+
+fn line_room(line: &Line, cap: usize) -> usize {
+  let under_way: usize = line
+    .under_way
+    .iter()
+    .map(|p| match &p.what {
+      What::Octets(b) => b.len(),
+      What::End | What::Reset => 0,
     })
-  else {
-    return;
+    .sum();
+  cap.saturating_sub(under_way.saturating_add(line.arrived.len()))
+}
+
+fn cancel_due(st: &mut State, key: Option<(Duration, u64)>) {
+  if let Some(k) = key {
+    let _ = st.due.remove(&k);
+  }
+}
+
+fn maybe_gc_stream(st: &mut State, stream_id: u64) {
+  let should_remove = st.net.tcp_streams.get(&stream_id).is_some_and(|s| {
+    s.ends[0].handles == 0
+      && s.ends[1].handles == 0
+      && s.ends[0].is != Is::Open
+      && s.ends[1].is != Is::Open
+      && s.lines[0].under_way.is_empty()
+      && s.lines[1].under_way.is_empty()
+  });
+  if should_remove && let Some(s) = st.net.tcp_streams.remove(&stream_id) {
+    for line in s.lines {
+      cancel_due(st, line.arrive_key);
+      cancel_due(st, line.give_up_key);
+    }
+  }
+}
+
+fn line_cut_between(st: &State, src_ip: IpAddr, dst_ip: IpAddr, dst_host: Option<u64>) -> bool {
+  if st.net.plan_for(src_ip, dst_ip).down || st.net.plan_for(dst_ip, src_ip).down {
+    return true;
+  }
+  match dst_host {
+    Some(SCENARIO_HOST) => false,
+    Some(hid) => st.hosts.get(&hid).is_some_and(|h| h.dead_silently),
+    None => host_unreachable(st, dst_ip),
+  }
+}
+
+/// 1. Whether `line` of `stream_id` is currently cut (either direction down or destination dark).
+pub(crate) fn cut(st: &State, stream_id: u64, line: usize) -> bool {
+  let Some(s) = st.net.tcp_streams.get(&stream_id) else {
+    return true;
   };
-  let plan = st.net.plan_for(local_ip, peer_ip);
+  let src = &s.ends[line];
+  let dst = &s.ends[1 - line];
+  line_cut_between(st, src.address.ip(), dst.address.ip(), Some(dst.host))
+}
+
+/// 2. Enqueues `what` onto `lines[line]` of `stream_id`. Returns `true` if the piece entered the
+/// line, or `false` if a `Reset` met a cut line and was dropped.
+pub(crate) fn send(st: &mut State, stream_id: u64, line: usize, what: What) -> bool {
+  if !st.net.tcp_streams.contains_key(&stream_id) {
+    return false;
+  }
+  if cut(st, stream_id, line) {
+    if matches!(what, What::Reset) {
+      return false;
+    }
+    let now = st.now;
+    let schedule_timeout = {
+      let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+      let ln = &mut s.lines[line];
+      ln.under_way.push_back(Piece { what, due: None });
+      if ln.stuck_since.is_none() {
+        ln.stuck_since = Some(now);
+        Some((now, ln.give_up_after))
+      } else {
+        None
+      }
+    };
+    if let Some((since, after)) = schedule_timeout {
+      let key = (now.saturating_add(after), st.next_id());
+      st.due.insert(
+        key,
+        Due::Net(NetEvent::TcpGiveUp {
+          stream: stream_id,
+          line,
+          since,
+        }),
+      );
+      if let Some(s) = st.net.tcp_streams.get_mut(&stream_id) {
+        s.lines[line].give_up_key = Some(key);
+      }
+    }
+    return true;
+  }
+
+  let (src_ip, dst_ip, mut busy, last_arrival) = {
+    let s = st.net.tcp_streams.get(&stream_id).unwrap();
+    (
+      s.ends[line].address.ip(),
+      s.ends[1 - line].address.ip(),
+      s.lines[line].busy_until,
+      s.lines[line].last_arrival,
+    )
+  };
+  let wire_len = match &what {
+    What::Octets(b) => b.len(),
+    What::End | What::Reset => 0,
+  };
+  let plan = st.net.plan_for(src_ip, dst_ip);
   let now = st.now;
   let arrival = st
     .net
     .draw_tcp_flight(&plan, now, wire_len, &mut busy, &mut st.faults)
     .max(last_arrival);
-  if let Some(e) = st.net.tcp_endpoints.get_mut(&src_id) {
-    e.send_busy_until = busy;
-    e.last_send_arrival = arrival;
+
+  let schedule_first = {
+    let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+    let ln = &mut s.lines[line];
+    ln.busy_until = busy;
+    ln.last_arrival = arrival;
+    ln.under_way.push_back(Piece {
+      what,
+      due: Some(arrival),
+    });
+    ln.arrive_key.is_none()
+  };
+  if schedule_first {
+    let key = (arrival, st.next_id());
+    st.due.insert(
+      key,
+      Due::Net(NetEvent::TcpArrive {
+        stream: stream_id,
+        line,
+      }),
+    );
+    if let Some(s) = st.net.tcp_streams.get_mut(&stream_id) {
+      s.lines[line].arrive_key = Some(key);
+    }
   }
-  let key = (arrival, st.next_id());
-  st.due.insert(
-    key,
-    Due::Net(NetEvent::TcpDeliver {
-      src_id,
-      dst_id,
-      segment,
-      wire_len,
-    }),
-  );
+  true
 }
 
-fn shutdown_locked(st: &mut State, id: u64, how: Shutdown, wakers: &mut Vec<Waker>) {
-  let is_silent = st
-    .net
-    .tcp_endpoints
-    .get(&id)
-    .is_some_and(|e| host_is_silent(st, e.host_id));
-  if is_silent {
+/// 3. Delivers the first piece on `lines[line]` of `stream_id`.
+pub(crate) fn arrive(st: &mut State, stream_id: u64, line: usize, wakers: &mut Vec<Waker>) {
+  if !st.net.tcp_streams.contains_key(&stream_id) {
     return;
   }
-  let send_fin = if let Some(ep) = st.net.tcp_endpoints.get_mut(&id) {
-    let mut fin_peer = None;
-    if matches!(how, Shutdown::Read | Shutdown::Both) {
-      ep.read_open = false;
-      if let Some(w) = ep.read_waker.take() {
-        wakers.push(w);
+  if let Some(s) = st.net.tcp_streams.get_mut(&stream_id) {
+    s.lines[line].arrive_key = None;
+    if s.lines[line].under_way.is_empty() {
+      maybe_gc_stream(st, stream_id);
+      return;
+    }
+  }
+
+  if cut(st, stream_id, line) {
+    let now = st.now;
+    let schedule_timeout = {
+      let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+      let ln = &mut s.lines[line];
+      ln.under_way.retain(|p| !matches!(p.what, What::Reset));
+      for p in &mut ln.under_way {
+        p.due = None;
+      }
+      if !ln.under_way.is_empty() && ln.stuck_since.is_none() {
+        ln.stuck_since = Some(now);
+        Some((now, ln.give_up_after))
+      } else {
+        None
+      }
+    };
+    if let Some((since, after)) = schedule_timeout {
+      let key = (now.saturating_add(after), st.next_id());
+      st.due.insert(
+        key,
+        Due::Net(NetEvent::TcpGiveUp {
+          stream: stream_id,
+          line,
+          since,
+        }),
+      );
+      if let Some(s) = st.net.tcp_streams.get_mut(&stream_id) {
+        s.lines[line].give_up_key = Some(key);
       }
     }
-    if matches!(how, Shutdown::Write | Shutdown::Both) && ep.write_open {
-      ep.write_open = false;
-      fin_peer = ep.peer_id;
-      if let Some(w) = ep.write_waker.take() {
-        wakers.push(w);
-      }
-    }
-    fin_peer
-  } else {
-    None
+    maybe_gc_stream(st, stream_id);
+    return;
+  }
+
+  let (piece, next_due) = {
+    let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+    let ln = &mut s.lines[line];
+    let Some(piece) = ln.under_way.pop_front() else {
+      return;
+    };
+    let next_due = ln.under_way.front().and_then(|p| p.due);
+    (piece, next_due)
   };
-  if let Some(pid) = send_fin {
-    let plan_down = st
-      .net
-      .tcp_endpoints
-      .get(&id)
-      .is_some_and(|e| st.net.plan_for(e.local_addr.ip(), e.peer_addr.ip()).down);
-    if plan_down {
-      if let Some(e) = st.net.tcp_endpoints.get_mut(&id) {
-        e.held_while_down.push(TcpSegment::Fin);
+  if let Some(due) = next_due {
+    let at = due.max(st.now);
+    let key = (at, st.next_id());
+    st.due.insert(
+      key,
+      Due::Net(NetEvent::TcpArrive {
+        stream: stream_id,
+        line,
+      }),
+    );
+    if let Some(s) = st.net.tcp_streams.get_mut(&stream_id) {
+      s.lines[line].arrive_key = Some(key);
+    }
+  }
+
+  let dst = 1 - line;
+  let dst_state = st.net.tcp_streams.get(&stream_id).unwrap().ends[dst].is;
+  match dst_state {
+    Is::Open => match piece.what {
+      What::Octets(bytes) => {
+        let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+        if s.ends[dst].reading {
+          s.lines[line].arrived.extend(bytes);
+          if let Some(w) = s.lines[line].read_waker.take() {
+            wakers.push(w);
+          }
+        } else {
+          // Behind `shutdown(Read)`, arriving octets are discarded as if read without a reset.
+          if let Some(w) = s.lines[line].write_waker.take() {
+            wakers.push(w);
+          }
+        }
       }
-    } else {
-      schedule_segment_locked(st, id, pid, TcpSegment::Fin, 0);
+      What::End => {
+        let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+        s.lines[line].ended = true;
+        if let Some(w) = s.lines[line].read_waker.take() {
+          wakers.push(w);
+        }
+      }
+      What::Reset => {
+        let discard = st.net.rst_discards_unread;
+        let (dst_arrive_key, dst_give_up_key) = {
+          let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+          s.ends[dst].is = Is::Reset { told: false };
+          if discard {
+            s.lines[line].arrived.clear();
+          }
+          if let Some(w) = s.lines[line].read_waker.take() {
+            wakers.push(w);
+          }
+          s.lines[dst].under_way.clear();
+          s.lines[dst].stuck_since = None;
+          if let Some(w) = s.lines[dst].write_waker.take() {
+            wakers.push(w);
+          }
+          (
+            s.lines[dst].arrive_key.take(),
+            s.lines[dst].give_up_key.take(),
+          )
+        };
+        cancel_due(st, dst_arrive_key);
+        cancel_due(st, dst_give_up_key);
+      }
+    },
+    Is::Gone => match piece.what {
+      What::Octets(_) => {
+        if let Some(s) = st.net.tcp_streams.get_mut(&stream_id)
+          && let Some(w) = s.lines[line].write_waker.take()
+        {
+          wakers.push(w);
+        }
+        let _ = send(st, stream_id, dst, What::Reset);
+      }
+      What::End | What::Reset => {}
+    },
+    Is::Reset { .. } | Is::TimedOut | Is::Forgotten => match piece.what {
+      What::Octets(_) => {
+        if let Some(s) = st.net.tcp_streams.get_mut(&stream_id)
+          && let Some(w) = s.lines[line].write_waker.take()
+        {
+          wakers.push(w);
+        }
+        let _ = send(st, stream_id, dst, What::Reset);
+      }
+      What::End => {
+        let _ = send(st, stream_id, dst, What::Reset);
+      }
+      What::Reset => {}
+    },
+  }
+
+  maybe_gc_stream(st, stream_id);
+}
+
+/// 4. Called after every plan change, `heal`, and `Host::start`: resumes waiting pieces on lines
+/// that are no longer cut and wakes any writer whose line now has room.
+pub(crate) fn look_again(st: &mut State, wakers: &mut Vec<Waker>) {
+  let ids: Vec<u64> = st.net.tcp_streams.keys().copied().collect();
+  for stream_id in ids {
+    for line in 0..2 {
+      let has_untimed = st
+        .net
+        .tcp_streams
+        .get(&stream_id)
+        .is_some_and(|s| s.lines[line].under_way.iter().any(|p| p.due.is_none()));
+      if has_untimed && !cut(st, stream_id, line) {
+        let recovery = st.net.draw_recovery_delay();
+        let now = st.now;
+        let (give_up_key, schedule_at) = {
+          let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+          let ln = &mut s.lines[line];
+          ln.stuck_since = None;
+          let gkey = ln.give_up_key.take();
+          let t = now.saturating_add(recovery).max(ln.last_arrival);
+          for p in &mut ln.under_way {
+            if p.due.is_none() {
+              p.due = Some(t);
+            }
+          }
+          ln.last_arrival = ln.last_arrival.max(t);
+          let sched = if ln.arrive_key.is_none() {
+            ln.under_way.front().and_then(|p| p.due)
+          } else {
+            None
+          };
+          (gkey, sched)
+        };
+        cancel_due(st, give_up_key);
+        if let Some(at) = schedule_at {
+          let key = (at.max(now), st.next_id());
+          st.due.insert(
+            key,
+            Due::Net(NetEvent::TcpArrive {
+              stream: stream_id,
+              line,
+            }),
+          );
+          if let Some(s) = st.net.tcp_streams.get_mut(&stream_id) {
+            s.lines[line].arrive_key = Some(key);
+          }
+        }
+      }
+
+      if let Some((src_ip, dst_ip)) = st
+        .net
+        .tcp_streams
+        .get(&stream_id)
+        .map(|s| (s.ends[line].address.ip(), s.ends[1 - line].address.ip()))
+      {
+        let plan = st.net.plan_for(src_ip, dst_ip);
+        if let Some(s) = st.net.tcp_streams.get_mut(&stream_id)
+          && line_room(&s.lines[line], plan.buffer) > 0
+          && let Some(w) = s.lines[line].write_waker.take()
+        {
+          wakers.push(w);
+        }
+      }
     }
   }
 }
 
-fn release_endpoint_ref_locked(
+/// 5. Write-timeout event: if `stuck_since` still matches `since`, clears `under_way` and marks
+/// the writing end `TimedOut`.
+pub(crate) fn give_up(
   st: &mut State,
-  id: u64,
-  close_read: bool,
-  close_write: bool,
+  stream_id: u64,
+  line: usize,
+  since: Duration,
   wakers: &mut Vec<Waker>,
 ) {
-  let Some(host_id) = st.net.tcp_endpoints.get(&id).map(|ep| ep.host_id) else {
-    return;
-  };
-  if host_is_silent(st, host_id) {
+  let matches = st
+    .net
+    .tcp_streams
+    .get(&stream_id)
+    .is_some_and(|s| s.lines[line].stuck_since == Some(since));
+  if !matches {
     return;
   }
-  let should_remove = if let Some(ep) = st.net.tcp_endpoints.get_mut(&id) {
-    if close_read {
-      ep.read_refs = ep.read_refs.saturating_sub(1);
-      if ep.read_refs == 0 {
-        ep.read_open = false;
+
+  let (arrive_key, give_up_key) = {
+    let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+    let ln = &mut s.lines[line];
+    ln.stuck_since = None;
+    ln.under_way.clear();
+    let akey = ln.arrive_key.take();
+    let gkey = ln.give_up_key.take();
+    if s.ends[line].is == Is::Open {
+      s.ends[line].is = Is::TimedOut;
+      s.ends[line].writing = false;
+      if let Some(w) = s.lines[line].write_waker.take() {
+        wakers.push(w);
+      }
+      if let Some(w) = s.lines[1 - line].read_waker.take() {
+        wakers.push(w);
       }
     }
-    ep.refs = ep.refs.saturating_sub(1);
-    ep.refs == 0
+    (akey, gkey)
+  };
+  cancel_due(st, arrive_key);
+  cancel_due(st, give_up_key);
+  st.count("tcp write timed out (link down)");
+  maybe_gc_stream(st, stream_id);
+}
+
+/// 6. Releases one end of `stream_id` due to handle drop, host kill, or power loss.
+pub(crate) fn let_go(
+  st: &mut State,
+  stream_id: u64,
+  end: usize,
+  how: LetGo,
+  wakers: &mut Vec<Waker>,
+) {
+  let Some((host, addr, was_state, was_writing, linger, unread)) =
+    st.net.tcp_streams.get(&stream_id).map(|s| {
+      let e = &s.ends[end];
+      (
+        e.host,
+        e.address,
+        e.is,
+        e.writing,
+        e.linger,
+        !s.lines[1 - end].arrived.is_empty(),
+      )
+    })
+  else {
+    return;
+  };
+  if matches!(was_state, Is::Gone | Is::Forgotten) {
+    return;
+  }
+  if how == LetGo::Drop && host_is_silent(st, host) {
+    return;
+  }
+
+  st.net.release_tcp_addr(addr);
+  let other = 1 - end;
+  {
+    let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+    s.ends[end].handles = 0;
+    s.ends[end].reading = false;
+    s.ends[end].writing = false;
+    if let Some(w) = s.lines[other].read_waker.take() {
+      wakers.push(w);
+    }
+    if let Some(w) = s.lines[end].write_waker.take() {
+      wakers.push(w);
+    }
+    if !s.lines[other].arrived.is_empty() {
+      s.lines[other].arrived.clear();
+      if let Some(w) = s.lines[other].write_waker.take() {
+        wakers.push(w);
+      }
+    }
+  }
+
+  match how {
+    LetGo::Power => {
+      let give_up_key = {
+        let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+        let ln = &mut s.lines[end];
+        ln.under_way.retain(|p| p.due.is_some());
+        ln.stuck_since = None;
+        s.ends[end].is = Is::Forgotten;
+        ln.give_up_key.take()
+      };
+      cancel_due(st, give_up_key);
+    }
+    LetGo::Drop | LetGo::Kill => {
+      let force_reset = unread || linger == Some(Duration::ZERO);
+      if force_reset {
+        let give_up_key = {
+          let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+          let ln = &mut s.lines[end];
+          ln.under_way.retain(|p| p.due.is_some());
+          ln.stuck_since = None;
+          ln.give_up_key.take()
+        };
+        cancel_due(st, give_up_key);
+        if was_state == Is::Open && send(st, stream_id, end, What::Reset) {
+          st.count("tcp drop sent reset");
+        }
+      } else if was_state == Is::Open && was_writing {
+        let _ = send(st, stream_id, end, What::End);
+      }
+      if let Some(s) = st.net.tcp_streams.get_mut(&stream_id) {
+        s.ends[end].is = Is::Gone;
+      }
+    }
+  }
+
+  maybe_gc_stream(st, stream_id);
+}
+
+fn shutdown_locked(
+  st: &mut State,
+  stream_id: u64,
+  side: usize,
+  how: Shutdown,
+  wakers: &mut Vec<Waker>,
+) {
+  let Some((host, state)) = st
+    .net
+    .tcp_streams
+    .get(&stream_id)
+    .map(|s| (s.ends[side].host, s.ends[side].is))
+  else {
+    return;
+  };
+  if host_is_silent(st, host) || matches!(state, Is::Gone | Is::Forgotten) {
+    return;
+  }
+
+  let send_end = {
+    let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
+    if matches!(how, Shutdown::Read | Shutdown::Both) {
+      s.ends[side].reading = false;
+      if let Some(w) = s.lines[1 - side].read_waker.take() {
+        wakers.push(w);
+      }
+    }
+    if matches!(how, Shutdown::Write | Shutdown::Both) && s.ends[side].writing {
+      s.ends[side].writing = false;
+      if let Some(w) = s.lines[side].write_waker.take() {
+        wakers.push(w);
+      }
+      s.ends[side].is == Is::Open
+    } else {
+      false
+    }
+  };
+  if send_end {
+    let _ = send(st, stream_id, side, What::End);
+  }
+}
+
+fn release_handle_locked(st: &mut State, stream_id: u64, side: usize, wakers: &mut Vec<Waker>) {
+  let Some(host) = st
+    .net
+    .tcp_streams
+    .get(&stream_id)
+    .map(|s| s.ends[side].host)
+  else {
+    return;
+  };
+  if host_is_silent(st, host) {
+    return;
+  }
+  let last = if let Some(s) = st.net.tcp_streams.get_mut(&stream_id) {
+    s.ends[side].handles = s.ends[side].handles.saturating_sub(1);
+    s.ends[side].handles == 0
   } else {
     false
   };
-  if should_remove {
-    let force_reset = st
-      .net
-      .tcp_endpoints
-      .get(&id)
-      .is_some_and(|ep| !ep.read_buf.is_empty() || ep.linger == Some(Duration::ZERO));
-    if !force_reset && close_write {
-      shutdown_locked(st, id, Shutdown::Write, wakers);
-    }
-    close_endpoint_locked(st, id, force_reset, wakers);
-  }
-}
-
-pub(crate) fn close_endpoint_locked(
-  st: &mut State,
-  id: u64,
-  force_reset: bool,
-  wakers: &mut Vec<Waker>,
-) {
-  close_endpoint_mode_locked(st, id, force_reset, false, wakers);
-}
-
-pub(crate) fn close_endpoint_mode_locked(
-  st: &mut State,
-  id: u64,
-  force_reset: bool,
-  silent: bool,
-  wakers: &mut Vec<Waker>,
-) {
-  let Some(mut ep) = st.net.tcp_endpoints.remove(&id) else {
-    return;
-  };
-  st.net.release_tcp_addr(ep.local_addr);
-  if let Some(w) = ep.read_waker.take() {
-    wakers.push(w);
-  }
-  if let Some(w) = ep.write_waker.take() {
-    wakers.push(w);
-  }
-  if let Some(pid) = ep.peer_id {
-    if let Some(peer) = st.net.tcp_endpoints.get_mut(&pid)
-      && peer.peer_id == Some(id)
-    {
-      peer.peer_id = None;
-    }
-    if silent {
-      return;
-    }
-    let seg = if force_reset {
-      st.count("tcp drop sent reset");
-      TcpSegment::Reset
-    } else if ep.write_open {
-      TcpSegment::Fin
-    } else {
-      return;
-    };
-    let plan = st.net.plan_for(ep.local_addr.ip(), ep.peer_addr.ip());
-    if !plan.down {
-      let arrival = st
-        .now
-        .saturating_add(st.net.draw_delay(&plan))
-        .max(ep.last_send_arrival);
-      let key = (arrival, st.next_id());
-      st.due.insert(
-        key,
-        Due::Net(NetEvent::TcpDeliver {
-          src_id: id,
-          dst_id: pid,
-          segment: seg,
-          wire_len: 0,
-        }),
-      );
-    }
-  }
-}
-
-/// Flushes segments queued while a link was down once a new plan brings it back up.
-pub(crate) fn flush_down_segments_locked(st: &mut State, from: Option<IpAddr>, to: Option<IpAddr>) {
-  let ids: Vec<u64> = st
-    .net
-    .tcp_endpoints
-    .iter()
-    .filter_map(|(&id, ep)| {
-      if ep.held_while_down.is_empty() {
-        return None;
-      }
-      if let (Some(f), Some(t)) = (from, to)
-        && (ep.local_addr.ip() != f || ep.peer_addr.ip() != t)
-      {
-        return None;
-      }
-      let plan = st.net.plan_for(ep.local_addr.ip(), ep.peer_addr.ip());
-      (!plan.down).then_some(id)
-    })
-    .collect();
-
-  for id in ids {
-    let (peer_id, segments) = {
-      let Some(ep) = st.net.tcp_endpoints.get_mut(&id) else {
-        continue;
-      };
-      ep.write_stuck_since = None;
-      (ep.peer_id, std::mem::take(&mut ep.held_while_down))
-    };
-    let Some(pid) = peer_id else {
-      continue;
-    };
-    let recovery = st.net.draw_recovery_delay();
-    let now = st.now;
-    let mut arrival = now.saturating_add(recovery);
-    for seg in segments {
-      let wire_len = match &seg {
-        TcpSegment::Data(b) => b.len(),
-        TcpSegment::Fin | TcpSegment::Reset => 0,
-      };
-      if let Some(ep) = st.net.tcp_endpoints.get_mut(&id) {
-        arrival = arrival.max(ep.last_send_arrival);
-        ep.last_send_arrival = arrival;
-      }
-      let key = (arrival, st.next_id());
-      st.due.insert(
-        key,
-        Due::Net(NetEvent::TcpDeliver {
-          src_id: id,
-          dst_id: pid,
-          segment: seg,
-          wire_len,
-        }),
-      );
-    }
+  if last {
+    let_go(st, stream_id, side, LetGo::Drop, wakers);
   }
 }
 
@@ -1582,11 +1887,9 @@ pub(crate) fn handle_tcp_connect(
     return;
   }
 
-  let plan_fwd = st.net.plan_for(client_addr.ip(), target.ip());
-  let plan_rev = st.net.plan_for(target.ip(), client_addr.ip());
-  let target_dark = host_unreachable(st, target.ip());
-  if plan_fwd.down || plan_rev.down || target_dark {
+  if line_cut_between(st, client_addr.ip(), target.ip(), None) {
     st.net.release_tcp_addr(client_addr);
+    st.count("connect timed out (link down)");
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::TimedOut));
       if let Some(w) = entry.waker.take() {
@@ -1638,6 +1941,7 @@ pub(crate) fn handle_tcp_connect(
       return;
     }
     st.net.release_tcp_addr(client_addr);
+    st.count("connect timed out (link down)");
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::TimedOut));
       if let Some(w) = entry.waker.take() {
@@ -1647,79 +1951,52 @@ pub(crate) fn handle_tcp_connect(
     return;
   }
 
-  let client_id = st.next_id();
-  let server_id = st.next_id();
-  let down_timeout_c = st.net.draw_down_timeout();
-  let down_timeout_s = st.net.draw_down_timeout();
+  let stream_id = st.next_id();
+  let give_up_0 = st.net.draw_down_timeout();
+  let give_up_1 = st.net.draw_down_timeout();
   let now = st.now;
   let only_v6 = target.is_ipv6();
 
-  st.net.tcp_endpoints.insert(
-    client_id,
-    Endpoint {
-      id: client_id,
-      host_id: client_host_id,
-      peer_id: Some(server_id),
-      local_addr: client_addr,
-      peer_addr: target,
-      refs: 1,
-      read_refs: 1,
-      read_open: true,
-      write_open: true,
-      peer_fin: false,
-      peer_reset: false,
-      reset_error_delivered: false,
-      timed_out: false,
-      read_buf: VecDeque::new(),
-      in_flight_out: 0,
-      write_stuck_since: None,
-      down_timeout: down_timeout_c,
-      send_busy_until: now,
-      last_send_arrival: now,
-      read_waker: None,
-      write_waker: None,
-      ttl: 64,
-      nodelay: false,
-      linger: None,
-      only_v6,
-      held_while_down: Vec::new(),
-    },
-  );
-  st.net.tcp_endpoints.insert(
-    server_id,
-    Endpoint {
-      id: server_id,
-      host_id: server_host_id,
-      peer_id: Some(client_id),
-      local_addr: target,
-      peer_addr: client_addr,
-      refs: 1,
-      read_refs: 1,
-      read_open: true,
-      write_open: true,
-      peer_fin: false,
-      peer_reset: false,
-      reset_error_delivered: false,
-      timed_out: false,
-      read_buf: VecDeque::new(),
-      in_flight_out: 0,
-      write_stuck_since: None,
-      down_timeout: down_timeout_s,
-      send_busy_until: now,
-      last_send_arrival: now,
-      read_waker: None,
-      write_waker: None,
-      ttl: 64,
-      nodelay: false,
-      linger: None,
-      only_v6,
-      held_while_down: Vec::new(),
+  let new_end = |host, address| End {
+    host,
+    address,
+    handles: 1,
+    writing: true,
+    reading: true,
+    is: Is::Open,
+    ttl: 64,
+    nodelay: false,
+    linger: None,
+    only_v6,
+  };
+  let new_line = |give_up_after| Line {
+    under_way: VecDeque::new(),
+    arrived: VecDeque::new(),
+    ended: false,
+    busy_until: now,
+    last_arrival: now,
+    stuck_since: None,
+    give_up_after,
+    arrive_key: None,
+    give_up_key: None,
+    read_waker: None,
+    write_waker: None,
+  };
+
+  st.net.tcp_streams.insert(
+    stream_id,
+    StreamState {
+      ends: [
+        new_end(client_host_id, client_addr),
+        new_end(server_host_id, target),
+      ],
+      lines: [new_line(give_up_0), new_line(give_up_1)],
     },
   );
 
   if let Some(ln) = st.net.tcp_listeners.get_mut(&listener_id) {
     ln.queue.push_back(PendingAccept {
-      server_stream_id: server_id,
+      stream_id,
       peer_addr: client_addr,
     });
     if let Some(w) = ln.accept_waker.take() {
@@ -1728,124 +2005,11 @@ pub(crate) fn handle_tcp_connect(
   }
 
   if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
-    entry.result = Some(Ok(client_id));
+    entry.result = Some(Ok(stream_id));
     if let Some(w) = entry.waker.take() {
       wakers.push(w);
     }
   }
-}
-
-pub(crate) fn handle_tcp_deliver(
-  st: &mut State,
-  src_id: u64,
-  dst_id: u64,
-  segment: TcpSegment,
-  wire_len: usize,
-  wakers: &mut Vec<Waker>,
-) {
-  if wire_len > 0
-    && let Some(src) = st.net.tcp_endpoints.get_mut(&src_id)
-  {
-    src.in_flight_out = src.in_flight_out.saturating_sub(wire_len);
-    if let Some(w) = src.write_waker.take() {
-      wakers.push(w);
-    }
-  }
-
-  let dst_missing_or_closed_read = match st.net.tcp_endpoints.get(&dst_id) {
-    None => true,
-    Some(dst) => !dst.read_open && matches!(segment, TcpSegment::Data(ref b) if !b.is_empty()),
-  };
-
-  if dst_missing_or_closed_read {
-    if matches!(segment, TcpSegment::Data(ref b) if !b.is_empty())
-      && src_id != 0
-      && let Some((peer_ip, local_ip)) = st
-        .net
-        .tcp_endpoints
-        .get(&src_id)
-        .map(|s| (s.peer_addr.ip(), s.local_addr.ip()))
-    {
-      let plan_rev = st.net.plan_for(peer_ip, local_ip);
-      if !host_unreachable(st, peer_ip) && !plan_rev.down {
-        // Data arriving at a closed endpoint triggers a RST back to sender one way later.
-        let delay = st.net.draw_delay(&plan_rev);
-        let key = (st.now.saturating_add(delay), st.next_id());
-        st.due.insert(
-          key,
-          Due::Net(NetEvent::TcpDeliver {
-            src_id: dst_id,
-            dst_id: src_id,
-            segment: TcpSegment::Reset,
-            wire_len: 0,
-          }),
-        );
-      }
-    }
-    return;
-  }
-
-  let Some(dst) = st.net.tcp_endpoints.get_mut(&dst_id) else {
-    return;
-  };
-  match segment {
-    TcpSegment::Data(bytes) => {
-      if dst.peer_reset {
-        return;
-      }
-      dst.read_buf.extend(bytes);
-      if let Some(w) = dst.read_waker.take() {
-        wakers.push(w);
-      }
-    }
-    TcpSegment::Fin => {
-      dst.peer_fin = true;
-      if let Some(w) = dst.read_waker.take() {
-        wakers.push(w);
-      }
-    }
-    TcpSegment::Reset => {
-      dst.peer_reset = true;
-      if let Some(w) = dst.read_waker.take() {
-        wakers.push(w);
-      }
-      if let Some(w) = dst.write_waker.take() {
-        wakers.push(w);
-      }
-    }
-  }
-}
-
-pub(crate) fn handle_tcp_down_timeout(
-  st: &mut State,
-  endpoint_id: u64,
-  stuck_since: Duration,
-  wakers: &mut Vec<Waker>,
-) {
-  let Some((local_ip, peer_ip)) = st
-    .net
-    .tcp_endpoints
-    .get(&endpoint_id)
-    .filter(|ep| ep.write_stuck_since == Some(stuck_since))
-    .map(|ep| (ep.local_addr.ip(), ep.peer_addr.ip()))
-  else {
-    return;
-  };
-  let plan = st.net.plan_for(local_ip, peer_ip);
-  if !plan.down {
-    return;
-  }
-  if let Some(ep) = st.net.tcp_endpoints.get_mut(&endpoint_id) {
-    ep.timed_out = true;
-    ep.held_while_down.clear();
-    if let Some(w) = ep.write_waker.take() {
-      wakers.push(w);
-    }
-    if let Some(w) = ep.read_waker.take() {
-      wakers.push(w);
-    }
-  }
-  st.count("tcp write timed out (link down)");
 }
 
 pub(crate) fn wake_all(wakers: Vec<Waker>) {
