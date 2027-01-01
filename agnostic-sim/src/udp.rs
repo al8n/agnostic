@@ -13,7 +13,7 @@ use std::{
 use agnostic_net::{ToSocketAddrs, UdpSocket};
 
 use crate::{
-  host::{current_host_id, host_is_silent, resolve_bind_addr},
+  host::{current_host_id, host_is_alive, host_is_silent, resolve_bind_addr},
   net::{
     DEFAULT_UDP_QUEUE_BYTES, Ecn, InboundDatagram, NetEvent, NetState, UdpState, dummy_listener,
   },
@@ -155,6 +155,12 @@ impl SimUdpSocket {
     let host_id = current_host_id();
     let shared = run.shared.clone();
     let ids = shared.with(|st| {
+      if !host_is_alive(st, host_id) {
+        return Err(io::Error::new(
+          io::ErrorKind::BrokenPipe,
+          "host is not alive",
+        ));
+      }
       let address = resolve_bind_addr(st, host_id, address)?;
       let actual_addr = if address.port() == 0 {
         let Some(port) = st.net.alloc_udp_port(address.ip()) else {
@@ -315,6 +321,12 @@ impl UdpSocket for SimUdpSocket {
     let mut last_err = None;
     for raw_candidate in addrs {
       let bound = shared.with(|st| {
+        if !host_is_alive(st, host_id) {
+          return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "host is not alive",
+          ));
+        }
         let candidate = resolve_bind_addr(st, host_id, raw_candidate)?;
         let actual_addr = if candidate.port() == 0 {
           let Some(port) = st.net.alloc_udp_port(candidate.ip()) else {

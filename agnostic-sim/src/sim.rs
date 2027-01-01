@@ -16,7 +16,7 @@ use std::{
 };
 
 use crate::{
-  host::{HostAction, host_name},
+  host::{HeldClosure, HostAction, host_name},
   net::NetEvent,
   options::Options,
   rng::{between, nanos},
@@ -328,14 +328,27 @@ fn drain_cancels(run: &Run) {
       }
 
       let removed_closure = run.closures.borrow_mut().remove(&id);
-      if let Some((_hid, body)) = removed_closure {
+      if let Some((hid, gen_num, body)) = removed_closure {
         let removed_due = run.shared.with(|st| {
           st.digest.feed(b'x', id);
           st.note(Note::Cancel(id));
           st.trace("cancel_closure");
-          if let Some(pos) = st.line.iter().position(|&(queued, _)| queued == id) {
-            st.line.remove(pos);
-            return None;
+          if let Some(h) = st.hosts.get_mut(&hid) {
+            if let Some(pos) = h.line.iter().position(|&(queued, _)| queued == id) {
+              h.line.remove(pos);
+              return None;
+            }
+            if let Some(pos) = h
+              .held_closures
+              .iter()
+              .position(|ev| matches!(ev, HeldClosure::Begin(cid) if *cid == id))
+            {
+              h.held_closures.remove(pos);
+              if h.started_gen == gen_num {
+                st.release_thread(hid);
+              }
+              return None;
+            }
           }
           let begin_key = st
             .due
@@ -343,14 +356,18 @@ fn drain_cancels(run: &Run) {
             .find_map(|(&k, v)| matches!(v, Due::Begin(cid) if *cid == id).then_some(k));
           if let Some(k) = begin_key {
             let item = st.due.remove(&k);
-            st.release_thread();
+            if st.hosts.get(&hid).is_some_and(|h| h.started_gen == gen_num) {
+              st.release_thread(hid);
+            }
             item
           } else {
             None
           }
         });
         drop(removed_due);
+        let prev_host = run.current_host.replace(hid);
         drop(body);
+        run.current_host.set(prev_host);
       }
     }
   }
@@ -379,11 +396,39 @@ fn process_due(run: &Run) {
         waker.wake();
       }
       Due::Begin(id) => {
-        let entry = run.closures.borrow_mut().remove(&id);
-        let Some((host_id, body)) = entry else {
-          run.shared.with(|st| st.release_thread());
+        let meta = run
+          .closures
+          .borrow()
+          .get(&id)
+          .map(|(hid, gen_num, _)| (*hid, *gen_num));
+        let Some((host_id, host_gen)) = meta else {
           continue;
         };
+        let state = run.shared.with(|st| {
+          let Some(h) = st.hosts.get_mut(&host_id) else {
+            return 0u8; // dead
+          };
+          if !h.alive || h.started_gen != host_gen {
+            return 0;
+          }
+          if h.held {
+            h.held_closures.push_back(HeldClosure::Begin(id));
+            return 1; // held
+          }
+          2 // run now
+        });
+        if state == 1 {
+          continue;
+        }
+        let Some((_, _, body)) = run.closures.borrow_mut().remove(&id) else {
+          continue;
+        };
+        if state == 0 {
+          let prev_host = run.current_host.replace(host_id);
+          drop(body);
+          run.current_host.set(prev_host);
+          continue;
+        }
         run.shared.with(|st| {
           st.digest.feed(b'B', id);
           st.note(Note::Begin(id));
@@ -407,22 +452,50 @@ fn process_due(run: &Run) {
             st.trace("closure_panic");
           });
         }
-        run.finishing.borrow_mut().insert(id, (host_id, publish));
+        run
+          .finishing
+          .borrow_mut()
+          .insert(id, (host_id, host_gen, publish));
         run.shared.with(|st| st.schedule_done(id, did_lookup));
       }
       Due::Done(id) => {
-        let entry = run.finishing.borrow_mut().remove(&id);
-        let deliver = run.shared.with(|st| {
+        let meta = run
+          .finishing
+          .borrow()
+          .get(&id)
+          .map(|(hid, gen_num, _)| (*hid, *gen_num));
+        let Some((host_id, host_gen)) = meta else {
+          continue;
+        };
+        let state = run.shared.with(|st| {
+          let Some(h) = st.hosts.get_mut(&host_id) else {
+            return 0u8;
+          };
+          if !h.alive || h.started_gen != host_gen {
+            return 0;
+          }
+          if h.held {
+            h.held_closures.push_back(HeldClosure::Done(id));
+            return 1;
+          }
           st.digest.feed(b'E', id);
           st.note(Note::Done(id));
           st.trace("closure_done");
-          st.release_thread();
-          entry.as_ref().is_some_and(|(hid, _)| {
-            *hid == SCENARIO_HOST || st.hosts.get(hid).is_some_and(|h| h.alive)
-          })
+          st.release_thread(host_id);
+          2
         });
-        if deliver && let Some((_, publish)) = entry {
+        if state == 1 {
+          continue;
+        }
+        let Some((_, _, publish)) = run.finishing.borrow_mut().remove(&id) else {
+          continue;
+        };
+        if state == 2 {
           publish();
+        } else {
+          let prev_host = run.current_host.replace(host_id);
+          drop(publish);
+          run.current_host.set(prev_host);
         }
       }
       Due::Net(event) => {
@@ -545,86 +618,34 @@ fn drain_host_actions(run: &Run) {
 }
 
 fn teardown_host(run: &Run, host_id: u64, silent: bool) {
-  // 1. Mark the host dead first so drops cannot send farewells or spawn new work.
-  let ended_wakers = run.shared.with(|st| {
+  // 1. Mark the host dead and bump its ended generation first, and close every socket/listener
+  //    owned by it before any of its futures or closures drop.
+  let (ended_wakers, net_wakers) = run.shared.with(|st| {
+    let mut ended_wakers = Vec::new();
     let Some(h) = st.hosts.get_mut(&host_id) else {
-      return Vec::new();
+      return (ended_wakers, Vec::new());
     };
     h.alive = false;
     h.dead_silently = silent;
     h.held = false;
     h.root_task = None;
-    std::mem::take(&mut h.ended_wakers)
-  });
-
-  // 2. Collect and drop every task belonging to this host.
-  let task_ids: Vec<u64> = run
-    .tasks
-    .borrow()
-    .iter()
-    .filter_map(|(&tid, t)| (t.host_id == host_id).then_some(tid))
-    .collect();
-  let mut removed_tasks = Vec::with_capacity(task_ids.len());
-  {
-    let mut tasks = run.tasks.borrow_mut();
-    for tid in &task_ids {
-      if let Some(t) = tasks.remove(tid) {
-        removed_tasks.push(t);
+    h.ended_gen = h.started_gen;
+    h.busy = 0;
+    h.line.clear();
+    h.held_closures.clear();
+    let ended_gen = h.ended_gen;
+    let ready_tokens: Vec<u64> = h
+      .ended_waiters
+      .iter()
+      .filter_map(|(&tok, &(target, _))| (ended_gen >= target).then_some(tok))
+      .collect();
+    for tok in ready_tokens {
+      if let Some((_, w)) = h.ended_waiters.remove(&tok) {
+        ended_wakers.push(w);
       }
     }
-  }
-  {
-    let mut woken = lock(&run.shared.woken);
-    for &tid in &task_ids {
-      woken.ids.remove(&tid);
-    }
-  }
-  run.shared.with(|st| {
-    for &tid in &task_ids {
-      st.weights.remove(&tid);
-      st.task_hosts.remove(&tid);
-    }
-  });
-  let prev_host = run.current_host.replace(host_id);
-  drop(removed_tasks);
-  run.current_host.set(prev_host);
 
-  // 3. Cancel queued blocking closures of this host that have not begun yet.
-  let closure_ids: Vec<u64> = run
-    .closures
-    .borrow()
-    .iter()
-    .filter_map(|(&cid, (hid, _))| (*hid == host_id).then_some(cid))
-    .collect();
-  let mut dropped_bodies = Vec::new();
-  {
-    let mut closures = run.closures.borrow_mut();
-    for cid in &closure_ids {
-      if let Some((_, body)) = closures.remove(cid) {
-        dropped_bodies.push(body);
-      }
-    }
-  }
-  run.shared.with(|st| {
-    for cid in closure_ids {
-      if let Some(pos) = st.line.iter().position(|&(q, _)| q == cid) {
-        st.line.remove(pos);
-      } else if let Some(k) = st
-        .due
-        .iter()
-        .find_map(|(&k, v)| matches!(v, Due::Begin(c) if *c == cid).then_some(k))
-      {
-        st.due.remove(&k);
-        st.release_thread();
-      }
-    }
-  });
-  drop(dropped_bodies);
-
-  // 4. Close every socket and listener owned by this host.
-  let net_wakers = run.shared.with(|st| {
     let mut wakers = Vec::new();
-
     let listener_ids: Vec<u64> = st
       .net
       .tcp_listeners
@@ -702,8 +723,101 @@ fn teardown_host(run: &Run, host_id: u64, silent: bool) {
         }
       }
     }
-    wakers
+
+    (ended_wakers, wakers)
   });
+
+  // 2. Collect every task, queued blocking closure, and unpublished result of this host.
+  let task_ids: Vec<u64> = run
+    .tasks
+    .borrow()
+    .iter()
+    .filter_map(|(&tid, t)| (t.host_id == host_id).then_some(tid))
+    .collect();
+  let mut removed_tasks = Vec::with_capacity(task_ids.len());
+  {
+    let mut tasks = run.tasks.borrow_mut();
+    for tid in &task_ids {
+      if let Some(t) = tasks.remove(tid) {
+        removed_tasks.push(t);
+      }
+    }
+  }
+  {
+    let mut woken = lock(&run.shared.woken);
+    for &tid in &task_ids {
+      woken.ids.remove(&tid);
+    }
+  }
+
+  let closure_ids: Vec<u64> = run
+    .closures
+    .borrow()
+    .iter()
+    .filter_map(|(&cid, (hid, _, _))| (*hid == host_id).then_some(cid))
+    .collect();
+  let mut dropped_bodies = Vec::with_capacity(closure_ids.len());
+  {
+    let mut closures = run.closures.borrow_mut();
+    for cid in &closure_ids {
+      if let Some((_, _, body)) = closures.remove(cid) {
+        dropped_bodies.push(body);
+      }
+    }
+  }
+
+  let finishing_ids: Vec<u64> = run
+    .finishing
+    .borrow()
+    .iter()
+    .filter_map(|(&cid, (hid, _, _))| (*hid == host_id).then_some(cid))
+    .collect();
+  let mut dropped_finishing = Vec::with_capacity(finishing_ids.len());
+  {
+    let mut finishing = run.finishing.borrow_mut();
+    for cid in &finishing_ids {
+      if let Some((_, _, publish)) = finishing.remove(cid) {
+        dropped_finishing.push(publish);
+      }
+    }
+  }
+
+  let removed_due = run.shared.with(|st| {
+    for &tid in &task_ids {
+      st.weights.remove(&tid);
+      st.task_hosts.remove(&tid);
+    }
+    let mut removed = Vec::new();
+    for cid in closure_ids {
+      if let Some(k) = st
+        .due
+        .iter()
+        .find_map(|(&k, v)| matches!(v, Due::Begin(c) if *c == cid).then_some(k))
+        && let Some(item) = st.due.remove(&k)
+      {
+        removed.push(item);
+      }
+    }
+    for cid in finishing_ids {
+      if let Some(k) = st
+        .due
+        .iter()
+        .find_map(|(&k, v)| matches!(v, Due::Done(c) if *c == cid).then_some(k))
+        && let Some(item) = st.due.remove(&k)
+      {
+        removed.push(item);
+      }
+    }
+    removed
+  });
+  drop(removed_due);
+
+  // 3. Drop tasks, queued closure bodies, and unpublished results with `current_host = host_id`.
+  let prev_host = run.current_host.replace(host_id);
+  drop(removed_tasks);
+  drop(dropped_bodies);
+  drop(dropped_finishing);
+  run.current_host.set(prev_host);
 
   wake_all(net_wakers);
   wake_all(ended_wakers);
@@ -717,30 +831,35 @@ fn start_host(run: &Run, host_id: u64) {
     teardown_host(run, host_id, false);
   }
 
-  let prev_host = run.current_host.replace(host_id);
-  let fut = {
-    let programs = run.host_programs.borrow();
-    programs.get(&host_id).map(|factory| factory())
-  };
-  run.current_host.set(prev_host);
-  let Some(fut) = fut else {
+  let Some(factory) = run.host_programs.borrow().get(&host_id).cloned() else {
     return;
   };
 
-  let (task_id, wakers) = run.shared.with(|st| {
+  // Mark the host alive first (preserving `held`), then call the factory outside any borrow.
+  let wakers = run.shared.with(|st| {
     let mut wakers = Vec::new();
-    let tid = st.new_task_on(host_id);
     if let Some(h) = st.hosts.get_mut(&host_id) {
       h.alive = true;
       h.dead_silently = false;
-      h.held = false;
-      h.generation = h.generation.wrapping_add(1);
-      h.root_task = Some(tid);
+      h.pending_starts = h.pending_starts.saturating_sub(1);
+      h.started_gen = h.started_gen.wrapping_add(1);
     }
     look_again(st, &mut wakers);
-    (tid, wakers)
+    wakers
   });
   wake_all(wakers);
+
+  let prev_host = run.current_host.replace(host_id);
+  let fut = factory();
+  run.current_host.set(prev_host);
+
+  let task_id = run.shared.with(|st| {
+    let tid = st.new_task_on(host_id);
+    if let Some(h) = st.hosts.get_mut(&host_id) {
+      h.root_task = Some(tid);
+    }
+    tid
+  });
   let waker = run.shared.waker(task_id);
   run.tasks.borrow_mut().insert(
     task_id,
@@ -814,11 +933,11 @@ fn list_waiting(run: &Run, include_main: bool) -> String {
       let hname = host_name(st, task.host_id);
       parts.push(format!("task {id} ({}) [host={hname}]", task.kind));
     }
-    for (&id, (hid, _)) in run.closures.borrow().iter() {
+    for (&id, (hid, _, _)) in run.closures.borrow().iter() {
       let hname = host_name(st, *hid);
       parts.push(format!("closure {id} (queued, host={hname})"));
     }
-    for (&id, (hid, _)) in run.finishing.borrow().iter() {
+    for (&id, (hid, _, _)) in run.finishing.borrow().iter() {
       let hname = host_name(st, *hid);
       parts.push(format!("closure {id} (finishing, host={hname})"));
     }
@@ -838,7 +957,7 @@ fn build_report(shared: &Shared) -> (Report, TraceLog) {
       elapsed: st.now.saturating_sub(BOOT),
       digest: st.digest.value(),
       faults: st.faults.clone(),
-      blocking_threads: st.threads,
+      blocking_threads: st.hosts.get(&SCENARIO_HOST).map_or(1, |h| h.threads),
       longest_blocking_line: st.longest_line,
       longest_blocking_wait: st.longest_wait,
     };

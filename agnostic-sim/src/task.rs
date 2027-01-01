@@ -20,7 +20,7 @@ use agnostic_lite::{
 
 use crate::{
   clock::{SimInstant, SimSleep},
-  host::{current_host_id, host_is_silent},
+  host::{current_host_id, host_is_alive},
   world::{Shared, Task, current, lock, panic_message},
 };
 
@@ -492,22 +492,24 @@ impl AsyncSpawner for SimSpawner {
   {
     let run = current();
     let host_id = current_host_id();
-    let (id, silent) = run.shared.with(|st| {
-      let silent = host_is_silent(st, host_id);
+    let id = run.shared.with(|st| {
+      if !host_is_alive(st, host_id) {
+        return None;
+      }
       let id = st.new_task_on(host_id);
       st.trace("spawn");
-      (id, silent)
+      Some(id)
     });
     let slot = Arc::new(Mutex::new(Slot::new()));
-    if silent {
+    let Some(id) = id else {
       finish_sync(&slot, Err(SimJoinError::canceled()));
       return SimJoinHandle {
-        id,
+        id: 0,
         shared: run.shared.clone(),
         slot,
         detached: true,
       };
-    }
+    };
     let slot_ok = slot.clone();
     let slot_err = slot.clone();
     let waker = run.shared.waker(id);
@@ -561,22 +563,24 @@ impl AsyncLocalSpawner for SimSpawner {
       "agnostic-sim: spawn_local is disabled (Options::with_local_tasks(false))"
     );
     let host_id = current_host_id();
-    let (id, silent) = run.shared.with(|st| {
-      let silent = host_is_silent(st, host_id);
+    let id = run.shared.with(|st| {
+      if !host_is_alive(st, host_id) {
+        return None;
+      }
       let id = st.new_task_on(host_id);
       st.trace("spawn_local");
-      (id, silent)
+      Some(id)
     });
     let slot = Rc::new(RefCell::new(Slot::new()));
-    if silent {
+    let Some(id) = id else {
       slot.borrow_mut().result = Some(Err(SimJoinError::canceled()));
       return SimLocalJoinHandle {
-        id,
+        id: 0,
         shared: run.shared.clone(),
         slot,
         detached: true,
       };
-    }
+    };
     let slot_ok = slot.clone();
     let slot_err = slot.clone();
     let waker = run.shared.waker(id);
@@ -642,25 +646,26 @@ impl AsyncBlockingSpawner for SimSpawner {
   {
     let run = current();
     let host_id = current_host_id();
-    let (id, silent) = run.shared.with(|st| {
-      let silent = host_is_silent(st, host_id);
-      let id = st.next_id();
-      if !silent {
-        st.queue_closure(id);
-        st.trace("spawn_blocking");
+    let started = run.shared.with(|st| {
+      if !host_is_alive(st, host_id) {
+        return None;
       }
-      (id, silent)
+      let host_gen = st.hosts.get(&host_id).map_or(0, |h| h.started_gen);
+      let id = st.next_id();
+      st.queue_closure(host_id, id);
+      st.trace("spawn_blocking");
+      Some((id, host_gen))
     });
     let slot = Arc::new(Mutex::new(Slot::new()));
-    if silent {
+    let Some((id, host_gen)) = started else {
       finish_sync(&slot, Err(SimJoinError::canceled()));
       return SimBlockingHandle {
-        id,
+        id: 0,
         shared: run.shared.clone(),
         slot,
         detached: true,
       };
-    }
+    };
     let slot_pub = slot.clone();
     let body = Box::new(move || match catch_unwind(AssertUnwindSafe(f)) {
       Ok(val) => {
@@ -675,7 +680,10 @@ impl AsyncBlockingSpawner for SimSpawner {
         (publish, Some(msg))
       }
     });
-    run.closures.borrow_mut().insert(id, (host_id, body));
+    run
+      .closures
+      .borrow_mut()
+      .insert(id, (host_id, host_gen, body));
     SimBlockingHandle {
       id,
       shared: run.shared.clone(),
@@ -746,6 +754,28 @@ where
 {
   let run = current();
   let host_id = current_host_id();
+  let id = run.shared.with(|st| {
+    if !host_is_alive(st, host_id) {
+      return None;
+    }
+    let id = st.new_task_on(host_id);
+    st.trace("spawn_after");
+    Some(id)
+  });
+  let Some(id) = id else {
+    let shared = Arc::new(Mutex::new(AfterShared {
+      started,
+      deadline,
+      expired: false,
+      finished: true,
+      canceled: true,
+      aborted: false,
+      result: Some(Err(AfterHandleError::Canceled)),
+      handle_waker: None,
+      task_waker: None,
+    }));
+    return SimAfterHandle { shared };
+  };
   let shared = Arc::new(Mutex::new(AfterShared {
     started,
     deadline,
@@ -757,11 +787,6 @@ where
     handle_waker: None,
     task_waker: None,
   }));
-  let id = run.shared.with(|st| {
-    let id = st.new_task_on(host_id);
-    st.trace("spawn_after");
-    id
-  });
   let waker = run.shared.waker(id);
   let task_shared = shared.clone();
   let fail_shared = shared.clone();

@@ -18,7 +18,10 @@ use agnostic_net::{
 use futures_util::stream::Stream;
 
 use crate::{
-  host::{current_host_id, host_default_ip, host_is_silent, host_unreachable, resolve_bind_addr},
+  host::{
+    current_host_id, host_default_ip, host_is_alive, host_is_silent, host_unreachable,
+    resolve_bind_addr,
+  },
   net::{
     ConnectOutcome, DEFAULT_BACKLOG, End, Is, Line, ListenerState, NetEvent, NetState,
     PendingAccept, Piece, StreamState, What, dummy_listener,
@@ -235,6 +238,12 @@ impl TcpListener for SimTcpListener {
     let mut last_err = None;
     for raw_candidate in addrs {
       let bound = shared.with(|st| {
+        if !host_is_alive(st, host_id) {
+          return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "host is not alive",
+          ));
+        }
         let candidate = resolve_bind_addr(st, host_id, raw_candidate)?;
         let actual_addr = if candidate.port() == 0 {
           let Some(ephemeral) = st.net.alloc_tcp_ephemeral(candidate.ip()) else {
@@ -898,6 +907,12 @@ fn end_peer_addr(shared: &Shared, stream: u64, side: usize) -> io::Result<Socket
 async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result<SimTcpStream> {
   let client_host_id = current_host_id();
   let attempt_id = shared.with(|st| {
+    if !host_is_alive(st, client_host_id) {
+      return Err(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "host is not alive",
+      ));
+    }
     let target = if raw_target.ip().is_unspecified() && client_host_id != SCENARIO_HOST {
       SocketAddr::new(
         host_default_ip(st, client_host_id, raw_target.is_ipv6()),

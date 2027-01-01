@@ -1,16 +1,20 @@
 use core::{
-  future::{Future, poll_fn},
-  task::{Poll, Waker},
+  future::Future,
+  pin::Pin,
+  task::{Context, Poll, Waker},
 };
 use std::{
+  collections::{BTreeMap, VecDeque},
   fmt,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  rc::Rc,
   sync::Arc,
+  time::Duration,
 };
 
 use crate::world::{LocalFuture, SCENARIO_HOST, Shared, State, current};
 
-pub(crate) type ProgramFactory = Box<dyn Fn() -> LocalFuture>;
+pub(crate) type ProgramFactory = Rc<dyn Fn() -> LocalFuture>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostAction {
@@ -20,6 +24,12 @@ pub(crate) enum HostAction {
   CutPower,
   /// Start (or restart) the host's program at its address.
   Start,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldClosure {
+  Begin(u64),
+  Done(u64),
 }
 
 #[derive(Debug)]
@@ -32,9 +42,15 @@ pub(crate) struct HostState {
   pub(crate) alive: bool,
   pub(crate) dead_silently: bool,
   pub(crate) held: bool,
-  pub(crate) generation: u64,
+  pub(crate) started_gen: u64,
+  pub(crate) ended_gen: u64,
+  pub(crate) pending_starts: usize,
   pub(crate) root_task: Option<u64>,
-  pub(crate) ended_wakers: Vec<Waker>,
+  pub(crate) ended_waiters: BTreeMap<u64, (u64, Waker)>,
+  pub(crate) threads: usize,
+  pub(crate) busy: usize,
+  pub(crate) line: VecDeque<(u64, Duration)>,
+  pub(crate) held_closures: VecDeque<HeldClosure>,
 }
 
 /// One live resource still owned by a non-scenario host at the end of a scenario.
@@ -63,6 +79,66 @@ impl fmt::Debug for Host {
   }
 }
 
+struct EndedFuture {
+  host_id: u64,
+  target_gen: u64,
+  token: Option<u64>,
+  shared: Arc<Shared>,
+}
+
+impl Drop for EndedFuture {
+  fn drop(&mut self) {
+    if let Some(token) = self.token.take() {
+      let old = self.shared.with(|st| {
+        st.hosts
+          .get_mut(&self.host_id)
+          .and_then(|h| h.ended_waiters.remove(&token))
+      });
+      drop(old);
+    }
+  }
+}
+
+impl Future for EndedFuture {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    let (ready, old) = self.shared.with(|st| {
+      let Some(h) = st.hosts.get_mut(&self.host_id) else {
+        return (true, None);
+      };
+      if h.ended_gen >= self.target_gen {
+        let old = self
+          .token
+          .take()
+          .and_then(|tok| h.ended_waiters.remove(&tok));
+        return (true, old);
+      }
+      let token = match self.token {
+        Some(t) => t,
+        None => {
+          let t = st.next_id();
+          self.token = Some(t);
+          t
+        }
+      };
+      let old = st
+        .hosts
+        .get_mut(&self.host_id)
+        .unwrap()
+        .ended_waiters
+        .insert(token, (self.target_gen, cx.waker().clone()));
+      (false, old)
+    });
+    drop(old);
+    if ready {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
 impl Host {
   /// The host's current IPv4 address (`10.0.0.1`, `10.0.0.2`, …; changes on [`Host::rebind`]).
   pub fn address(&self) -> IpAddr {
@@ -82,8 +158,8 @@ impl Host {
     })
   }
 
-  /// Kills the host's process: marks it silent immediately, drops its tasks, and closes its
-  /// sockets (what was already written still travels).
+  /// Kills the host's process: marks it dead immediately, closes its sockets (what was already
+  /// written still travels), and drops its tasks.
   pub fn kill(&self) {
     self.shared.with(|st| {
       if let Some(h) = st.hosts.get_mut(&self.id) {
@@ -117,7 +193,7 @@ impl Host {
     self.shared.with(|st| {
       if let Some(h) = st.hosts.get_mut(&self.id) {
         h.dead_silently = false;
-        h.held = false;
+        h.pending_starts += 1;
       }
       st.host_actions.push((self.id, HostAction::Start));
       st.digest.feed(b'A', self.id);
@@ -125,7 +201,8 @@ impl Host {
     });
   }
 
-  /// Pauses all tasks of this host while simulated time and the network continue.
+  /// Pauses all tasks and blocking closures of this host while simulated time and the network
+  /// continue.
   pub fn hold(&self) {
     self.shared.with(|st| {
       if let Some(h) = st.hosts.get_mut(&self.id) {
@@ -142,6 +219,7 @@ impl Host {
       if let Some(h) = st.hosts.get_mut(&self.id) {
         h.held = false;
       }
+      st.resume_held_closures(self.id);
       st.digest.feed(b'G', self.id);
     });
   }
@@ -192,21 +270,20 @@ impl Host {
     });
   }
 
-  /// Resolves once the host's current program run has returned (or been killed).
-  pub async fn ended(&self) {
-    poll_fn(|cx| {
-      self.shared.with(|st| {
-        let Some(h) = st.hosts.get_mut(&self.id) else {
-          return Poll::Ready(());
-        };
-        if !h.alive && !st.host_actions.iter().any(|&(hid, _)| hid == self.id) {
-          return Poll::Ready(());
-        }
-        h.ended_wakers.push(cx.waker().clone());
-        Poll::Pending
-      })
-    })
-    .await;
+  /// Resolves once the host's current program generation has returned (or been killed), even if a
+  /// later generation has already started.
+  pub fn ended(&self) -> impl Future<Output = ()> + Send + '_ {
+    let target_gen = self.shared.with(|st| {
+      st.hosts
+        .get(&self.id)
+        .map_or(0, |h| h.started_gen.saturating_add(h.pending_starts as u64))
+    });
+    EndedFuture {
+      host_id: self.id,
+      target_gen,
+      token: None,
+      shared: self.shared.clone(),
+    }
   }
 }
 
@@ -234,15 +311,22 @@ pub(crate) fn current_host_id() -> u64 {
   current().current_host.get()
 }
 
-pub(crate) fn host_is_silent(st: &State, host_id: u64) -> bool {
+/// The single liveness check asked by every spawn, bind, and connect path.
+pub(crate) fn host_is_alive(st: &State, host_id: u64) -> bool {
   if host_id == SCENARIO_HOST {
-    return false;
+    return true;
   }
-  st.hosts.get(&host_id).is_some_and(|h| !h.alive)
+  st.hosts.get(&host_id).is_some_and(|h| h.alive)
+}
+
+pub(crate) fn host_is_silent(st: &State, host_id: u64) -> bool {
+  !host_is_alive(st, host_id)
 }
 
 pub(crate) fn host_default_ip(st: &State, host_id: u64, ipv6: bool) -> IpAddr {
-  if let Some(h) = st.hosts.get(&host_id) {
+  if host_id != SCENARIO_HOST
+    && let Some(h) = st.hosts.get(&host_id)
+  {
     if ipv6 {
       IpAddr::V6(h.v6)
     } else {
@@ -315,5 +399,5 @@ where
   P: Fn() -> F + 'static,
   F: Future<Output = ()> + 'static,
 {
-  Box::new(move || Box::pin(program()))
+  Rc::new(move || Box::pin(program()))
 }

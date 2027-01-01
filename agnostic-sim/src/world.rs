@@ -15,8 +15,8 @@ use std::{
 
 use crate::{
   host::{
-    Host, HostAction, HostState, Living, ProgramFactory, alloc_host_ips, build_host_future,
-    host_name,
+    HeldClosure, Host, HostAction, HostState, Living, ProgramFactory, alloc_host_ips,
+    build_host_future, host_name,
   },
   net::{NetEvent, NetState, Plan},
   options::Options,
@@ -124,9 +124,7 @@ pub(crate) struct State {
   /// As on smol: a dropped handle cancels its task, and a closure that has not begun.
   pub(crate) drop_cancels: bool,
   pub(crate) cancels: Vec<u64>,
-  pub(crate) threads: usize,
-  pub(crate) busy: usize,
-  pub(crate) line: VecDeque<(u64, Duration)>,
+  pub(crate) blocking_threads_opt: Option<usize>,
   pub(crate) longest_line: usize,
   pub(crate) longest_wait: Duration,
   pub(crate) faults: BTreeMap<&'static str, u64>,
@@ -153,11 +151,33 @@ impl State {
     let weighted = order.below(2) == 1;
     let creeping = weather.below(2) == 1;
     let drop_cancels = weather.below(2) == 1;
-    let threads = options
+    let scenario_threads = options
       .blocking_threads
       .unwrap_or_else(|| [1, 4, 32, 512][closures.below(4) as usize]);
     let mut digest = Digest::new();
     digest.feed(b'S', seed);
+    let mut hosts = BTreeMap::new();
+    hosts.insert(
+      SCENARIO_HOST,
+      HostState {
+        id: SCENARIO_HOST,
+        name: "scenario".to_owned(),
+        v4: std::net::Ipv4Addr::LOCALHOST,
+        v6: std::net::Ipv6Addr::LOCALHOST,
+        alive: true,
+        dead_silently: false,
+        held: false,
+        started_gen: 1,
+        ended_gen: 0,
+        pending_starts: 0,
+        root_task: Some(MAIN),
+        ended_waiters: BTreeMap::new(),
+        threads: scenario_threads,
+        busy: 0,
+        line: VecDeque::new(),
+        held_closures: VecDeque::new(),
+      },
+    );
     let mut state = Self {
       seed,
       now: BOOT,
@@ -179,15 +199,13 @@ impl State {
       weights: BTreeMap::new(),
       drop_cancels,
       cancels: Vec::new(),
-      threads,
-      busy: 0,
-      line: VecDeque::new(),
+      blocking_threads_opt: options.blocking_threads,
       longest_line: 0,
       longest_wait: Duration::ZERO,
       faults: BTreeMap::new(),
       record: record.then(Vec::new),
       net: NetState::new(seed),
-      hosts: BTreeMap::new(),
+      hosts,
       ip_to_host: BTreeMap::new(),
       next_host_ip: 1,
       host_actions: Vec::new(),
@@ -242,15 +260,32 @@ impl State {
     id
   }
 
-  pub(crate) fn queue_closure(&mut self, id: u64) {
+  pub(crate) fn draw_blocking_threads(&mut self) -> usize {
+    self
+      .blocking_threads_opt
+      .unwrap_or_else(|| [1, 4, 32, 512][self.closures.below(4) as usize])
+  }
+
+  pub(crate) fn queue_closure(&mut self, host_id: u64, id: u64) {
     self.digest.feed(b'q', id);
     self.note(Note::Closure(id));
-    if self.busy < self.threads {
-      self.busy += 1;
-      self.schedule_begin(id);
+    let now = self.now;
+    let mut new_longest = self.longest_line;
+    let begin_now = if let Some(h) = self.hosts.get_mut(&host_id) {
+      if h.busy < h.threads {
+        h.busy += 1;
+        true
+      } else {
+        h.line.push_back((id, now));
+        new_longest = new_longest.max(h.line.len());
+        false
+      }
     } else {
-      self.line.push_back((id, self.now));
-      self.longest_line = self.longest_line.max(self.line.len());
+      false
+    };
+    self.longest_line = new_longest;
+    if begin_now {
+      self.schedule_begin(id);
     }
   }
 
@@ -286,13 +321,44 @@ impl State {
     self.due.insert(key, Due::Done(id));
   }
 
-  /// A closure's thread is free again, and the first in the line takes it.
-  pub(crate) fn release_thread(&mut self) {
-    self.busy = self.busy.saturating_sub(1);
-    if let Some((next, since)) = self.line.pop_front() {
-      self.busy += 1;
-      self.longest_wait = self.longest_wait.max(self.now.saturating_sub(since));
-      self.schedule_begin(next);
+  /// A closure's thread on `host_id` is free again, and the first in that host's line takes it.
+  pub(crate) fn release_thread(&mut self, host_id: u64) {
+    let now = self.now;
+    let next = if let Some(h) = self.hosts.get_mut(&host_id) {
+      h.busy = h.busy.saturating_sub(1);
+      if let Some((next_id, since)) = h.line.pop_front() {
+        h.busy += 1;
+        Some((next_id, since))
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+    if let Some((next_id, since)) = next {
+      self.longest_wait = self.longest_wait.max(now.saturating_sub(since));
+      self.schedule_begin(next_id);
+    }
+  }
+
+  /// Re-schedules blocking closure events that arrived while `host_id` was held, in order.
+  pub(crate) fn resume_held_closures(&mut self, host_id: u64) {
+    let pending = self
+      .hosts
+      .get_mut(&host_id)
+      .map(|h| std::mem::take(&mut h.held_closures))
+      .unwrap_or_default();
+    let now = self.now;
+    for ev in pending {
+      let key = (now, self.next_id());
+      match ev {
+        HeldClosure::Begin(id) => {
+          self.due.insert(key, Due::Begin(id));
+        }
+        HeldClosure::Done(id) => {
+          self.due.insert(key, Due::Done(id));
+        }
+      }
     }
   }
 
@@ -447,8 +513,8 @@ pub(crate) type Invariant = (String, Box<dyn Fn() -> bool>);
 pub(crate) struct Run {
   pub(crate) shared: Arc<Shared>,
   pub(crate) tasks: RefCell<BTreeMap<u64, Task>>,
-  pub(crate) closures: RefCell<BTreeMap<u64, (u64, Body)>>,
-  pub(crate) finishing: RefCell<BTreeMap<u64, (u64, Publish)>>,
+  pub(crate) closures: RefCell<BTreeMap<u64, (u64, u64, Body)>>,
+  pub(crate) finishing: RefCell<BTreeMap<u64, (u64, u64, Publish)>>,
   pub(crate) host_programs: RefCell<BTreeMap<u64, ProgramFactory>>,
   pub(crate) invariants: RefCell<Vec<Invariant>>,
   pub(crate) current_host: Cell<u64>,
@@ -568,8 +634,16 @@ impl World {
       st.no_chance = false;
       st.net.default_plan = Plan::new();
       st.net.links.clear();
+      let held_ids: Vec<u64> = st
+        .hosts
+        .iter()
+        .filter_map(|(&id, h)| h.held.then_some(id))
+        .collect();
       for h in st.hosts.values_mut() {
         h.held = false;
+      }
+      for hid in held_ids {
+        st.resume_held_closures(hid);
       }
       look_again(st, &mut wakers);
       wakers
@@ -588,6 +662,7 @@ impl World {
     let id = self.shared.with(|st| {
       let id = st.next_id();
       let (v4, v6) = alloc_host_ips(st);
+      let threads = st.draw_blocking_threads();
       st.hosts.insert(
         id,
         HostState {
@@ -598,9 +673,15 @@ impl World {
           alive: false,
           dead_silently: false,
           held: false,
-          generation: 0,
+          started_gen: 0,
+          ended_gen: 0,
+          pending_starts: 1,
           root_task: None,
-          ended_wakers: Vec::new(),
+          ended_waiters: BTreeMap::new(),
+          threads,
+          busy: 0,
+          line: VecDeque::new(),
+          held_closures: VecDeque::new(),
         },
       );
       st.ip_to_host.insert(IpAddr::V4(v4), id);
