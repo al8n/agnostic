@@ -37,13 +37,15 @@ fn design_section_1_scenario_hosts_kill_restart_dns_heal_and_living() {
 
   async fn ask<N: Net>(addr: &str) {
     loop {
-      if let Ok(mut s) = N::TcpStream::connect(addr).await
-        && s.write_all(b"ping").await.is_ok()
-      {
+      let attempt = async {
+        let mut s = N::TcpStream::connect(addr).await.ok()?;
+        s.write_all(b"ping").await.ok()?;
         let mut out = [0u8; 4];
-        if s.read_exact(&mut out).await.is_ok() && &out == b"ping" {
-          return;
-        }
+        s.read_exact(&mut out).await.ok()?;
+        (&out == b"ping").then_some(())
+      };
+      if let Ok(Some(())) = N::Runtime::timeout(Duration::from_secs(5), attempt).await {
+        return;
       }
       N::Runtime::sleep(Duration::from_millis(50)).await;
     }

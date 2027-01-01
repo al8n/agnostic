@@ -1090,7 +1090,7 @@ fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
   }
 
   let sim = run_sim_outcomes(prog::<SimNet>);
-  #[cfg(not(windows))]
+  #[cfg(target_os = "linux")]
   assert_beside_real(
     "tcp_shutdown_read_and_octets",
     run_tokio(prog::<TokioNet>),
@@ -1098,10 +1098,10 @@ fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
     &sim,
     &[],
   );
-  // Winsock2 resets the TCP connection when peer data arrives after `shutdown(SD_RECEIVE)`,
-  // whereas POSIX (and the simulator's section 5 contract) keeps the write direction open without
-  // RST.
-  #[cfg(windows)]
+  // Winsock2 and XNU/BSD can reset the TCP connection when peer data arrives after
+  // `shutdown(Read)`, whereas Linux (and the simulator's section 5 contract) discards the
+  // arriving octets and keeps the write direction open without RST.
+  #[cfg(not(target_os = "linux"))]
   {
     let expected = ShutReadOutcome::KeptWrite {
       write_ok: true,
@@ -1111,7 +1111,7 @@ fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
     for real in [run_tokio(prog::<TokioNet>), run_smol(prog::<SmolNet>)] {
       assert!(
         real == expected || real == ShutReadOutcome::Reset,
-        "unexpected Windows shutdown(Read) outcome: {real:?}"
+        "unexpected non-Linux shutdown(Read) outcome: {real:?}"
       );
     }
   }

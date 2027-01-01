@@ -478,9 +478,13 @@ fn plan_draw_triggers_every_fault_category_across_1000_seeds() {
           let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
           let addr = ln.local_addr().unwrap();
           let s = SimRuntime::spawn(async move {
-            if let Ok((mut st, _)) = ln.accept().await {
+            if let Ok(Ok((mut st, _))) =
+              SimRuntime::timeout(Duration::from_secs(30), ln.accept()).await
+            {
               let mut buf = [0u8; 512];
-              while let Ok(n) = st.read(&mut buf).await {
+              while let Ok(Ok(n)) =
+                SimRuntime::timeout(Duration::from_secs(30), st.read(&mut buf)).await
+              {
                 if n == 0 {
                   break;
                 }
@@ -531,10 +535,10 @@ fn plan_draw_triggers_every_fault_category_across_1000_seeds() {
     world.no_chance(false);
 
     world.name("spike.example", [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))]);
-    for _ in 0..160 {
+    for _ in 0..256 {
       let _ = SimRuntime::lookup("spike.example", 80);
     }
-    for _ in 0..160 {
+    for _ in 0..512 {
       let _ = SimRuntime::spawn_blocking(|| ()).await;
     }
 
