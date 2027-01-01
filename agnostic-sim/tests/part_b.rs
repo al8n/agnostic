@@ -1169,7 +1169,7 @@ fn tcp_write_to_closed_peer_does_not_overtake_peers_in_flight_octets() {
       assert!(a_done.load(std::sync::atomic::Ordering::SeqCst));
       let (first, second) = b_res.lock().unwrap().take().unwrap();
       assert_eq!(
-        first.as_deref(),
+        first.as_ref().map(|b| b.as_slice()),
         Some(&b"final-answer"[..]),
         "seed {seed}: peer's in-flight octets must arrive before synthetic reset"
       );
@@ -1346,19 +1346,20 @@ fn tcp_dropped_completed_connect_closes_peer_and_leaves_nothing_living() {
 
     let cli = world.host("cli", move || async move {
       SimRuntime::sleep(Duration::from_millis(5)).await;
-      let mut fut = Box::pin(SimTcpStream::connect(srv_addr));
-      // Poll once to initiate the handshake, then wait until it completes and drop without repolling.
-      let mut polled = false;
-      poll_fn(|cx| {
-        if !polled {
-          polled = true;
-          assert!(fut.as_mut().poll(cx).is_pending());
-        }
-        core::task::Poll::Ready(())
-      })
-      .await;
-      SimRuntime::sleep(Duration::from_millis(20)).await;
-      drop(fut);
+      {
+        let mut fut = std::pin::pin!(SimTcpStream::connect(srv_addr));
+        // Poll once to initiate the handshake, then wait until it completes and drop without repolling.
+        let mut polled = false;
+        poll_fn(|cx| {
+          if !polled {
+            polled = true;
+            assert!(fut.as_mut().poll(cx).is_pending());
+          }
+          core::task::Poll::Ready(())
+        })
+        .await;
+        SimRuntime::sleep(Duration::from_millis(20)).await;
+      }
     });
 
     cli.ended().await;
@@ -1651,7 +1652,7 @@ fn udp_bind_group_routes_known_senders_to_width_independent_members() {
     };
     for &(group_size, expected_idx) in &[(3usize, expected_of_3), (5usize, expected_of_5)] {
       let got_idx = Sim::new(Options::new(740)).run(move |_| async move {
-        let group = SimUdpSocket::bind_group(bind_addr, group_size)
+        let group = SimUdpSocket::bind_group(bind_addr.parse().unwrap(), group_size)
           .await
           .unwrap();
         let target = group[0].local_addr().unwrap();
@@ -1720,9 +1721,9 @@ fn udp_rate_paces_datagrams_and_drops_when_queue_wait_exceeds_200ms() {
     // Separate host pair: forward congestion must not block the reverse direction.
     let reverse_delay = std::sync::Arc::new(std::sync::Mutex::new(None));
     let reverse_delay_tx = reverse_delay.clone();
-    let rx_ip_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<Ipv4Addr>));
+    let rx_ip_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<IpAddr>));
     let rx_ip_for_tx = rx_ip_slot.clone();
-    let tx_ip_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<Ipv4Addr>));
+    let tx_ip_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<IpAddr>));
     let tx_ip_for_rx = tx_ip_slot.clone();
 
     let h_tx = world.host("tx", move || {
@@ -1732,7 +1733,7 @@ fn udp_rate_paces_datagrams_and_drops_when_queue_wait_exceeds_200ms() {
         let sock = SimUdpSocket::bind("0.0.0.0:9001").await.unwrap();
         SimRuntime::sleep(Duration::from_millis(5)).await;
         let dst_ip = rx_ip_for_tx.lock().unwrap().unwrap();
-        let dst = SocketAddr::new(IpAddr::V4(dst_ip), 9000);
+        let dst = SocketAddr::new(dst_ip, 9000);
         let t0 = SimRuntime::now();
         for _ in 0..8 {
           sock.send_to(&[b'f'; 1000], dst).await.unwrap();
@@ -1750,7 +1751,7 @@ fn udp_rate_paces_datagrams_and_drops_when_queue_wait_exceeds_200ms() {
         SimRuntime::sleep(Duration::from_millis(6)).await;
         let dst_ip = tx_ip_for_rx.lock().unwrap().unwrap();
         sock
-          .send_to(b"back", SocketAddr::new(IpAddr::V4(dst_ip), 9001))
+          .send_to(b"back", SocketAddr::new(dst_ip, 9001))
           .await
           .unwrap();
         core::future::pending::<()>().await

@@ -579,7 +579,7 @@ fn dead_host_drop_cannot_write_spawn_or_bind_on_kill_or_cut_power() {
           SimRuntime::spawn_after(Duration::from_millis(1), async move {
             a_ran.store(true, Ordering::SeqCst);
           });
-          let mut bind_fut = Box::pin(SimTcpListener::bind("0.0.0.0:9399"));
+          let mut bind_fut = std::pin::pin!(SimTcpListener::bind("0.0.0.0:9399"));
           let _ = bind_fut.as_mut().poll(&mut cx);
         }
       }

@@ -875,13 +875,13 @@ fn sleep_reset_rearms_timer_with_saved_waker_without_repoll() {
 
 #[test]
 fn duration_max_waits_forever_for_timers_while_instant_add_still_panics() {
-  use agnostic_lite::{AfterHandle, AsyncAfterSpawner, time::AsyncLocalDelay};
+  use agnostic_lite::AfterHandle;
   use futures_util::future::{Either, select};
 
   Sim::new(Options::new(810)).run(|_| async {
     // 1. sleep(Duration::MAX) waits without panicking.
-    let s_max = Box::pin(SimRuntime::sleep(Duration::MAX));
-    let s_short = Box::pin(SimRuntime::sleep(Duration::from_millis(5)));
+    let s_max = std::pin::pin!(SimRuntime::sleep(Duration::MAX));
+    let s_short = std::pin::pin!(SimRuntime::sleep(Duration::from_millis(5)));
     assert!(matches!(select(s_max, s_short).await, Either::Right(_)));
 
     // 2. timeout(Duration::MAX, ...) completes cleanly.
@@ -894,11 +894,11 @@ fn duration_max_waits_forever_for_timers_while_instant_add_still_panics() {
     assert_eq!(val, 42);
 
     // 3. delay(Duration::MAX, ...) and delay.reset(Duration::MAX) do not panic.
-    let mut d = Box::pin(SimRuntime::delay(Duration::MAX, async { 7u32 }));
+    let mut d = std::pin::pin!(SimRuntime::delay(Duration::MAX, async { 7u32 }));
     assert!(matches!(
       select(
         d.as_mut(),
-        Box::pin(SimRuntime::sleep(Duration::from_millis(1)))
+        std::pin::pin!(SimRuntime::sleep(Duration::from_millis(1)))
       )
       .await,
       Either::Right(_)
@@ -911,8 +911,8 @@ fn duration_max_waits_forever_for_timers_while_instant_add_still_panics() {
     let mut iv = SimRuntime::interval(Duration::MAX);
     assert!(matches!(
       select(
-        Box::pin(iv.next()),
-        Box::pin(SimRuntime::sleep(Duration::from_millis(1)))
+        std::pin::pin!(iv.next()),
+        std::pin::pin!(SimRuntime::sleep(Duration::from_millis(1)))
       )
       .await,
       Either::Right(_)

@@ -17,7 +17,7 @@ use std::{
 use agnostic_lite::{
   JoinHandle, LocalRuntimeLite, RuntimeLite,
   smol::SmolRuntime,
-  time::{AsyncDelay as _, Instant as _},
+  time::{AsyncDelay as _, AsyncSleep as _, Instant as _},
   tokio::TokioRuntime,
 };
 use agnostic_net::{
@@ -1162,24 +1162,25 @@ fn beside_real_34_connect_dropped_after_success_closes_accepted_peer() {
       }
     });
 
-    let mut cfut = Box::pin(N::TcpStream::connect(addr));
-    let mut polled = false;
-    let ready_stream = core::future::poll_fn(|cx| {
-      if polled {
-        return core::task::Poll::Ready(None);
+    {
+      let mut cfut = std::pin::pin!(N::TcpStream::connect(addr));
+      let mut polled = false;
+      let ready_stream = core::future::poll_fn(|cx| {
+        if polled {
+          return core::task::Poll::Ready(None);
+        }
+        polled = true;
+        match cfut.as_mut().poll(cx) {
+          core::task::Poll::Ready(res) => core::task::Poll::Ready(Some(res)),
+          core::task::Poll::Pending => core::task::Poll::Ready(None),
+        }
+      })
+      .await;
+      if let Some(res) = ready_stream {
+        drop(res.unwrap());
+      } else {
+        N::Runtime::sleep(Duration::from_millis(30)).await;
       }
-      polled = true;
-      match cfut.as_mut().poll(cx) {
-        core::task::Poll::Ready(res) => core::task::Poll::Ready(Some(res)),
-        core::task::Poll::Pending => core::task::Poll::Ready(None),
-      }
-    })
-    .await;
-    if let Some(res) = ready_stream {
-      drop(res.unwrap());
-    } else {
-      N::Runtime::sleep(Duration::from_millis(30)).await;
-      drop(cfut);
     }
 
     srv.await.unwrap()
