@@ -442,15 +442,19 @@ where
 }
 
 #[cfg(any(feature = "smol", feature = "wasm", test))]
+pub(crate) type SlotAfterCore<S, O, E> =
+  AfterCore<<S as crate::time::AsyncLocalSleep>::Instant, SlotHandle<O, E>>;
+
+#[cfg(any(feature = "smol", feature = "wasm", test))]
+pub(crate) type SlotAfterTask<F, S, Now> = SlotTask<AfterTask<F, S, Now>, <F as Future>::Output>;
+
+#[cfg(any(feature = "smol", feature = "wasm", test))]
 pub(crate) fn new_slot<F, S, Now, E>(
   start: S::Instant,
   deadline: Option<S::Instant>,
   future: F,
   now: Now,
-) -> (
-  AfterCore<S::Instant, SlotHandle<F::Output, E>>,
-  SlotTask<AfterTask<F, S, Now>, F::Output>,
-)
+) -> (SlotAfterCore<S, F::Output, E>, SlotAfterTask<F, S, Now>)
 where
   F: Future,
   S: AsyncLocalSleepExt,
@@ -722,7 +726,7 @@ mod tests {
     assert!(handle.is_expired());
     assert!(handle.is_finished());
     let mut h = std::pin::pin!(handle);
-    assert_eq!(h.as_mut().poll_join(&mut cx), Poll::Ready(Ok(11)));
+    assert!(matches!(h.as_mut().poll_join(&mut cx), Poll::Ready(Ok(11))));
   }
 
   #[test]
