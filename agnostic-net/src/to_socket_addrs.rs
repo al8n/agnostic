@@ -167,7 +167,19 @@ where
     let s = self.to_owned();
 
     ToSocketAddrsFuture::Blocking(R::spawn_blocking(move || {
-      std::net::ToSocketAddrs::to_socket_addrs(&s).map(sealed::OneOrMore::More)
+      let Some((host, port)) = s.rsplit_once(':') else {
+        return Err(io::Error::new(
+          io::ErrorKind::InvalidInput,
+          "invalid socket address",
+        ));
+      };
+      let Ok(port) = port.parse::<u16>() else {
+        return Err(io::Error::new(
+          io::ErrorKind::InvalidInput,
+          "invalid port value",
+        ));
+      };
+      R::lookup(host, port).map(|addrs| sealed::OneOrMore::More(addrs.into_iter()))
     }))
   }
 }
@@ -203,7 +215,7 @@ where
 
     let host = host.to_owned();
     ToSocketAddrsFuture::Blocking(R::spawn_blocking(move || {
-      std::net::ToSocketAddrs::to_socket_addrs(&(&host[..], port)).map(sealed::OneOrMore::More)
+      R::lookup(&host, port).map(|addrs| sealed::OneOrMore::More(addrs.into_iter()))
     }))
   }
 }

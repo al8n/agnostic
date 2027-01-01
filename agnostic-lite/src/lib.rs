@@ -181,6 +181,49 @@ pub mod async_io;
 
 pub use spawner::*;
 
+/// Error returned by [`LocalRuntimeLite::fill_random`] when the runtime's
+/// randomness source fails or is unavailable.
+#[cfg(feature = "random")]
+#[cfg_attr(docsrs, doc(cfg(feature = "random")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RandomError(RandomErrorKind);
+
+#[cfg(feature = "random")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RandomErrorKind {
+  Unavailable,
+  Getrandom(getrandom::Error),
+}
+
+#[cfg(feature = "random")]
+impl RandomError {
+  /// Creates an error indicating that no randomness source is available.
+  #[inline]
+  pub const fn unavailable() -> Self {
+    Self(RandomErrorKind::Unavailable)
+  }
+}
+
+#[cfg(feature = "random")]
+impl core::fmt::Display for RandomError {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self.0 {
+      RandomErrorKind::Unavailable => f.write_str("random source unavailable"),
+      RandomErrorKind::Getrandom(err) => core::fmt::Display::fmt(&err, f),
+    }
+  }
+}
+
+#[cfg(feature = "random")]
+impl core::error::Error for RandomError {}
+
+#[cfg(all(feature = "random", feature = "std"))]
+impl From<RandomError> for std::io::Error {
+  fn from(err: RandomError) -> Self {
+    std::io::Error::other(err)
+  }
+}
+
 /// Yielder hints the runtime to execution back
 pub trait Yielder {
   /// Yields execution back to the runtime.
@@ -290,6 +333,41 @@ pub trait LocalRuntimeLite: Sized + Unpin + Copy + Send + Sync + 'static {
 
   /// Block the current thread on the given future
   fn block_on<F: Future>(f: F) -> F::Output;
+
+  /// The time since 1970 by the system's calendar. `None` without one, or if it stands before that.
+  fn unix_time() -> Option<core::time::Duration> {
+    #[cfg(all(
+      feature = "std",
+      not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    {
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+    }
+    #[cfg(not(all(
+      feature = "std",
+      not(all(target_arch = "wasm32", target_os = "unknown"))
+    )))]
+    {
+      None
+    }
+  }
+
+  /// Fills `out` with octets that nobody can guess.
+  #[cfg(feature = "random")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "random")))]
+  fn fill_random(out: &mut [u8]) -> Result<(), RandomError> {
+    getrandom::fill(out).map_err(|err| RandomError(RandomErrorKind::Getrandom(err)))
+  }
+
+  /// The addresses of a host name, as the system finds them. It blocks its thread, so async code calls it through
+  /// [`spawn_blocking`](Self::spawn_blocking).
+  #[cfg(feature = "std")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+  fn lookup(host: &str, port: u16) -> std::io::Result<std::vec::Vec<std::net::SocketAddr>> {
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
+  }
 
   cfg_time_with_docsrs!(
     /// Returns an instant corresponding to "now".
@@ -611,5 +689,188 @@ pub mod tests {
     // scheduling grace for the after-task to actually run.
     R::sleep(Duration::from_millis(750 + 500)).await;
     assert_eq!(ctr.load(Ordering::SeqCst), 2);
+  }
+}
+
+#[cfg(all(test, feature = "tokio", feature = "time"))]
+mod calendar_and_chance_tests {
+  use core::{future::Future, time::Duration};
+
+  use crate::{LocalRuntimeLite, tokio::TokioRuntime};
+
+  #[derive(Debug, Clone, Copy)]
+  struct DeterministicRuntime;
+
+  impl LocalRuntimeLite for DeterministicRuntime {
+    type LocalSpawner = <TokioRuntime as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <TokioRuntime as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <TokioRuntime as LocalRuntimeLite>::Instant;
+    type LocalInterval = <TokioRuntime as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <TokioRuntime as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: Future;
+    type LocalTimeout<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "deterministic"
+    }
+
+    fn fqname() -> &'static str {
+      "deterministic"
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+      TokioRuntime::block_on(f)
+    }
+
+    fn unix_time() -> Option<Duration> {
+      Some(Duration::from_secs(1_700_000_000))
+    }
+
+    #[cfg(feature = "random")]
+    fn fill_random(out: &mut [u8]) -> Result<(), crate::RandomError> {
+      for (i, byte) in out.iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(31).wrapping_add(7);
+      }
+      Ok(())
+    }
+
+    fn lookup(host: &str, port: u16) -> std::io::Result<std::vec::Vec<std::net::SocketAddr>> {
+      if host == "example.invalid" {
+        Ok(std::vec![std::net::SocketAddr::from((
+          [127, 0, 0, 1],
+          port
+        ))])
+      } else {
+        Err(std::io::Error::new(
+          std::io::ErrorKind::NotFound,
+          "unknown host",
+        ))
+      }
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      TokioRuntime::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      TokioRuntime::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      TokioRuntime::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      TokioRuntime::sleep_local_until(instant)
+    }
+
+    fn delay_local<F: Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+      TokioRuntime::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F: Future>(deadline: Self::Instant, fut: F) -> Self::LocalDelay<F> {
+      TokioRuntime::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F: Future>(duration: Duration, future: F) -> Self::LocalTimeout<F> {
+      TokioRuntime::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F: Future>(deadline: Self::Instant, future: F) -> Self::LocalTimeout<F> {
+      TokioRuntime::timeout_local_at(deadline, future)
+    }
+  }
+
+  fn read_unix_time<R: LocalRuntimeLite>() -> Option<Duration> {
+    R::unix_time()
+  }
+
+  #[test]
+  fn default_unix_time_returns_system_clock() {
+    let now = read_unix_time::<TokioRuntime>().expect("std runtime has a calendar");
+    assert!(now.as_secs() > 1_700_000_000);
+  }
+
+  #[test]
+  fn runtime_can_override_unix_time() {
+    assert_eq!(
+      read_unix_time::<DeterministicRuntime>(),
+      Some(Duration::from_secs(1_700_000_000))
+    );
+  }
+
+  #[cfg(feature = "random")]
+  #[test]
+  fn default_fill_random_produces_distinct_entropy() {
+    let mut empty = [];
+    TokioRuntime::fill_random(&mut empty).expect("empty slice succeeds");
+
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    TokioRuntime::fill_random(&mut a).expect("first fill succeeds");
+    TokioRuntime::fill_random(&mut b).expect("second fill succeeds");
+    assert_ne!(a, [0u8; 32]);
+    assert_ne!(a, b);
+  }
+
+  #[cfg(feature = "random")]
+  #[test]
+  fn runtime_can_override_fill_random_and_report_unavailable() {
+    fn draw<R: LocalRuntimeLite>(out: &mut [u8]) -> Result<(), crate::RandomError> {
+      R::fill_random(out)
+    }
+
+    let mut a = [0u8; 16];
+    let mut b = [0u8; 16];
+    draw::<DeterministicRuntime>(&mut a).expect("deterministic fill succeeds");
+    draw::<DeterministicRuntime>(&mut b).expect("deterministic repeat succeeds");
+    assert_eq!(a, b);
+    assert_eq!(a[0], 7);
+    assert_eq!(a[1], 38);
+
+    let err = crate::RandomError::unavailable();
+    assert!(!err.to_string().is_empty());
+    let io_err: std::io::Error = err.into();
+    assert_eq!(io_err.kind(), std::io::ErrorKind::Other);
+  }
+
+  #[test]
+  fn default_lookup_resolves_loopback_literal() {
+    let addrs = TokioRuntime::lookup("127.0.0.1", 8080).expect("loopback literal resolves");
+    assert_eq!(
+      addrs,
+      std::vec![std::net::SocketAddr::from(([127, 0, 0, 1], 8080))]
+    );
+  }
+
+  #[test]
+  fn runtime_can_override_lookup() {
+    fn resolve<R: LocalRuntimeLite>(
+      host: &str,
+      port: u16,
+    ) -> std::io::Result<std::vec::Vec<std::net::SocketAddr>> {
+      R::lookup(host, port)
+    }
+
+    let addrs = resolve::<DeterministicRuntime>("example.invalid", 443)
+      .expect("overridden lookup resolves example.invalid");
+    assert_eq!(
+      addrs,
+      std::vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]
+    );
+
+    let err = resolve::<DeterministicRuntime>("other.invalid", 443)
+      .expect_err("unknown host returns runtime error");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
   }
 }
