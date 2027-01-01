@@ -106,32 +106,35 @@ impl Drop for EndedFuture {
 impl Future for EndedFuture {
   type Output = ();
 
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-    let (ready, old) = self.shared.with(|st| {
-      let Some(h) = st.hosts.get_mut(&self.host_id) else {
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    let this = self.get_mut();
+    let host_id = this.host_id;
+    let target_gen = this.target_gen;
+    let token_slot = &mut this.token;
+    let (ready, old) = this.shared.with(|st| {
+      let Some(h) = st.hosts.get_mut(&host_id) else {
         return (true, None);
       };
-      if h.ended_gen >= self.target_gen {
-        let old = self
-          .token
+      if h.ended_gen >= target_gen {
+        let old = token_slot
           .take()
           .and_then(|tok| h.ended_waiters.remove(&tok));
         return (true, old);
       }
-      let token = match self.token {
+      let token = match *token_slot {
         Some(t) => t,
         None => {
           let t = st.next_id();
-          self.token = Some(t);
+          *token_slot = Some(t);
           t
         }
       };
       let old = st
         .hosts
-        .get_mut(&self.host_id)
+        .get_mut(&host_id)
         .unwrap()
         .ended_waiters
-        .insert(token, (self.target_gen, cx.waker().clone()));
+        .insert(token, (target_gen, cx.waker().clone()));
       (false, old)
     });
     drop(old);
@@ -248,9 +251,9 @@ impl Host {
       // Existing TCP streams on this host are parted: peer writes lead nowhere until timeout,
       // and writes from this host come from an unknown address and are answered with a reset.
       for s in st.net.tcp_streams.values_mut() {
-        for side in 0..2 {
-          if s.ends[side].host == self.id {
-            s.ends[side].rebound = true;
+        for end in &mut s.ends {
+          if end.host == self.id {
+            end.rebound = true;
           }
         }
       }

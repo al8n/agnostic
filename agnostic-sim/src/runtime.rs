@@ -17,7 +17,7 @@ use crate::{
   options::Options,
   sim::Sim,
   task::SimSpawner,
-  world::{Note, current, try_current},
+  world::{Note, current},
 };
 
 /// A deterministic single-threaded runtime implementing [`RuntimeLite`].
@@ -62,15 +62,7 @@ impl LocalRuntimeLite for SimRuntime {
   }
 
   fn block_on<F: Future>(f: F) -> F::Output {
-    if let Some(run) = try_current() {
-      if run.in_closure.get() {
-        panic!(
-          "agnostic-sim: block_on cannot run inside a spawn_blocking closure (design section 6: \
-           the simulator thread is occupied and cannot poll tasks; simulated threads come in part D)"
-        );
-      }
-      panic!("agnostic-sim: block_on cannot be nested inside a running Sim::run");
-    }
+    crate::sim::check_not_nested("block_on");
     // `f` is not required to be `'static` by `LocalRuntimeLite::block_on`; drive it directly on
     // a seed-0 run without boxing it into `'static`.
     Sim::new(Options::new(0)).block_on_unboxed(f)
@@ -90,11 +82,10 @@ impl LocalRuntimeLite for SimRuntime {
         st.trace("fill_random_refused");
         return Err(RandomError::unavailable());
       }
-      let mut chunks = out.chunks_exact_mut(8);
-      for chunk in chunks.by_ref() {
-        chunk.copy_from_slice(&st.program.next_u64().to_le_bytes());
+      let (chunks, rem) = out.as_chunks_mut::<8>();
+      for chunk in chunks {
+        *chunk = st.program.next_u64().to_le_bytes();
       }
-      let rem = chunks.into_remainder();
       if !rem.is_empty() {
         let word = st.program.next_u64().to_le_bytes();
         rem.copy_from_slice(&word[..rem.len()]);

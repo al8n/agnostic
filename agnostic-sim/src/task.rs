@@ -14,8 +14,7 @@ use std::{
 
 use agnostic_lite::{
   AfterHandle, AfterHandleError, AsyncAfterSpawner, AsyncBlockingSpawner, AsyncLocalSpawner,
-  AsyncSpawner, JoinHandle, LocalJoinHandle, Yielder,
-  time::{AsyncLocalSleep, Instant},
+  AsyncSpawner, JoinHandle, LocalJoinHandle, Yielder, time::Instant,
 };
 
 use crate::{
@@ -282,7 +281,7 @@ impl<R> JoinHandle<R> for SimBlockingHandle<R> {
 
 struct AfterShared<O> {
   started: SimInstant,
-  deadline: SimInstant,
+  deadline: Option<SimInstant>,
   expired: bool,
   finished: bool,
   canceled: bool,
@@ -342,7 +341,7 @@ impl<O: Send + 'static> AfterHandle<O> for SimAfterHandle<O> {
   fn reset(&self, duration: Duration) {
     let task_waker = {
       let mut guard = lock(&self.shared);
-      guard.deadline = SimInstant(guard.started.uptime().saturating_add(duration));
+      guard.deadline = guard.started.checked_add(duration);
       guard.task_waker.take()
     };
     if let Some(w) = task_waker {
@@ -414,7 +413,7 @@ impl<F: Future> Future for AfterTask<F> {
 
       if !expired {
         if this.sleep.deadline() != deadline {
-          this.sleep.as_mut().reset(deadline);
+          this.sleep.as_mut().get_mut().reset_opt(deadline);
         }
         match this.sleep.as_mut().poll(cx) {
           Poll::Pending => return Poll::Pending,
@@ -714,7 +713,7 @@ impl AsyncAfterSpawner for SimSpawner {
     F: Future + Send + 'static,
   {
     let now = SimInstant::now();
-    spawn_after_inner(now, now + duration, future)
+    spawn_after_inner(now, now.checked_add(duration), future)
   }
 
   fn spawn_after_detach<F>(duration: Duration, future: F)
@@ -730,7 +729,7 @@ impl AsyncAfterSpawner for SimSpawner {
     F::Output: Send + 'static,
     F: Future + Send + 'static,
   {
-    spawn_after_inner(SimInstant::now(), instant, future)
+    spawn_after_inner(SimInstant::now(), Some(instant), future)
   }
 
   fn spawn_after_at_detach<F>(instant: Self::Instant, future: F)
@@ -744,7 +743,7 @@ impl AsyncAfterSpawner for SimSpawner {
 
 fn spawn_after_inner<F>(
   started: SimInstant,
-  deadline: SimInstant,
+  deadline: Option<SimInstant>,
   future: F,
 ) -> SimAfterHandle<F::Output>
 where
@@ -790,7 +789,7 @@ where
   let task_shared = shared.clone();
   let fail_shared = shared.clone();
   let task_fut = Box::pin(AfterTask {
-    sleep: SimSleep::new(deadline),
+    sleep: SimSleep::new_opt(deadline),
     future,
     shared: task_shared,
   });

@@ -29,14 +29,6 @@ fn std_base() -> StdInstant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SimInstant(pub(crate) Duration);
 
-impl SimInstant {
-  /// The uptime represented by this instant.
-  #[inline]
-  pub(crate) const fn uptime(self) -> Duration {
-    self.0
-  }
-}
-
 impl From<StdInstant> for SimInstant {
   fn from(instant: StdInstant) -> Self {
     Self(instant.saturating_duration_since(std_base()))
@@ -121,8 +113,11 @@ impl Instant for SimInstant {
 /// A sleep future on the simulator's clock.
 pub struct SimSleep {
   shared: Arc<Shared>,
-  deadline: SimInstant,
+  /// `None` means the sleep was armed with an overflowing duration (such as [`Duration::MAX`])
+  /// and waits without an end unless reset.
+  deadline: Option<SimInstant>,
   key: Option<(Duration, u64)>,
+  waker: Option<Waker>,
 }
 
 impl core::fmt::Debug for SimSleep {
@@ -135,15 +130,20 @@ impl core::fmt::Debug for SimSleep {
 
 impl SimSleep {
   pub(crate) fn new(deadline: SimInstant) -> Self {
+    Self::new_opt(Some(deadline))
+  }
+
+  pub(crate) fn new_opt(deadline: Option<SimInstant>) -> Self {
     let run = current();
     Self {
       shared: run.shared.clone(),
       deadline,
       key: None,
+      waker: None,
     }
   }
 
-  pub(crate) fn deadline(&self) -> SimInstant {
+  pub(crate) fn deadline(&self) -> Option<SimInstant> {
     self.deadline
   }
 
@@ -153,6 +153,31 @@ impl SimSleep {
     };
     let removed = self.shared.with(|st| st.due.remove(&key));
     drop(removed);
+  }
+
+  pub(crate) fn reset_opt(&mut self, deadline: Option<SimInstant>) {
+    let (removed, wake_now) = self.shared.with(|st| {
+      let old = self.key.take().and_then(|k| st.due.remove(&k));
+      self.deadline = deadline;
+      if st.over {
+        return (old, None);
+      }
+      let (Some(dl), Some(w)) = (deadline, self.waker.as_ref()) else {
+        return (old, None);
+      };
+      if st.now >= dl.0 {
+        return (old, Some(w.clone()));
+      }
+      let id = st.next_id();
+      let key = (dl.0, id);
+      st.due.insert(key, Due::Timer(w.clone()));
+      self.key = Some(key);
+      (old, None)
+    });
+    drop(removed);
+    if let Some(w) = wake_now {
+      w.wake();
+    }
   }
 }
 
@@ -167,24 +192,32 @@ impl Future for SimSleep {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
+    let old_waker = this.waker.replace(cx.waker().clone());
+    drop(old_waker);
+
+    let Some(deadline) = this.deadline else {
+      this.clear_timer();
+      return Poll::Pending;
+    };
+
     let (ready, removed) = this.shared.with(|st| {
       if st.over {
         return (false, None);
       }
-      if st.now >= this.deadline.0 {
+      if st.now >= deadline.0 {
         let old = this.key.take().and_then(|k| st.due.remove(&k));
         return (true, old);
       }
       let old = this.key.take().and_then(|k| st.due.remove(&k));
       let id = st.next_id();
-      let key = (this.deadline.0, id);
+      let key = (deadline.0, id);
       st.due.insert(key, Due::Timer(cx.waker().clone()));
       this.key = Some(key);
       (false, old)
     });
     drop(removed);
     if ready {
-      Poll::Ready(this.deadline)
+      Poll::Ready(deadline)
     } else {
       Poll::Pending
     }
@@ -195,16 +228,13 @@ impl AsyncLocalSleep for SimSleep {
   type Instant = SimInstant;
 
   fn reset(self: Pin<&mut Self>, deadline: Self::Instant) {
-    let this = self.get_mut();
-    this.clear_timer();
-    this.deadline = deadline;
+    self.get_mut().reset_opt(Some(deadline));
   }
 }
 
 impl AsyncLocalSleepExt for SimSleep {
   fn sleep_local(after: Duration) -> Self {
-    let deadline = SimInstant::now() + after;
-    Self::new(deadline)
+    Self::new_opt(SimInstant::now().checked_add(after))
   }
 
   fn sleep_local_until(deadline: Self::Instant) -> Self {
@@ -222,9 +252,13 @@ pub struct SimInterval {
 
 impl SimInterval {
   pub(crate) fn new(start: SimInstant, period: Duration) -> Self {
+    Self::new_opt(Some(start), period)
+  }
+
+  pub(crate) fn new_opt(start: Option<SimInstant>, period: Duration) -> Self {
     assert!(!period.is_zero(), "interval period must be non-zero");
     Self {
-      sleep: SimSleep::new(start),
+      sleep: SimSleep::new_opt(start),
       period,
     }
   }
@@ -242,8 +276,8 @@ impl AsyncLocalInterval for SimInterval {
   type Instant = SimInstant;
 
   fn reset(&mut self, interval: Duration) {
-    let next = SimInstant::now() + interval;
-    Pin::new(&mut self.sleep).reset(next);
+    let next = SimInstant::now().checked_add(interval);
+    self.sleep.reset_opt(next);
   }
 
   fn reset_at(&mut self, instant: Self::Instant) {
@@ -253,8 +287,8 @@ impl AsyncLocalInterval for SimInterval {
   fn poll_tick(&mut self, cx: &mut Context<'_>) -> Poll<Self::Instant> {
     match Pin::new(&mut self.sleep).poll(cx) {
       Poll::Ready(due) => {
-        let next = SimInstant(due.uptime().saturating_add(self.period));
-        Pin::new(&mut self.sleep).reset(next);
+        let next = due.checked_add(self.period);
+        self.sleep.reset_opt(next);
         Poll::Ready(due)
       }
       Poll::Pending => Poll::Pending,
@@ -264,8 +298,8 @@ impl AsyncLocalInterval for SimInterval {
 
 impl AsyncLocalIntervalExt for SimInterval {
   fn interval_local(period: Duration) -> Self {
-    let start = SimInstant::now() + period;
-    Self::new(start, period)
+    let start = SimInstant::now().checked_add(period);
+    Self::new_opt(start, period)
   }
 
   fn interval_local_at(start: Self::Instant, period: Duration) -> Self {
@@ -408,7 +442,11 @@ impl<F: Future> AsyncLocalDelay<F> for SimDelay<F> {
   }
 
   fn reset(self: Pin<&mut Self>, dur: Duration) {
-    self.project().sleep.reset(SimInstant::now() + dur);
+    self
+      .project()
+      .sleep
+      .get_mut()
+      .reset_opt(SimInstant::now().checked_add(dur));
   }
 
   fn reset_at(self: Pin<&mut Self>, at: Self::Instant) {
@@ -418,7 +456,15 @@ impl<F: Future> AsyncLocalDelay<F> for SimDelay<F> {
 
 impl<F: Future> AsyncLocalDelayExt<F> for SimDelay<F> {
   fn delay(dur: Duration, fut: F) -> Self {
-    Self::delay_at(SimInstant::now() + dur, fut)
+    Self {
+      future: fut,
+      sleep: SimSleep::sleep_local(dur),
+      control: Arc::new(Mutex::new(DelayControl {
+        aborted: false,
+        canceled: false,
+        waker: None,
+      })),
+    }
   }
 
   fn delay_at(at: Self::Instant, fut: F) -> Self {
