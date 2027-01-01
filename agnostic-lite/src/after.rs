@@ -1092,4 +1092,67 @@ mod tests {
       }
     }
   }
+
+  #[test]
+  fn slot_handle_drops_waker_outside_lock_on_replace_and_drop() {
+    struct ReentrantWake {
+      slot: Arc<Mutex<SlotInner<u32>>>,
+      dropped: Arc<AtomicUsize>,
+    }
+
+    impl Wake for ReentrantWake {
+      fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for ReentrantWake {
+      fn drop(&mut self) {
+        // Re-acquiring the slot lock during waker drop deadlocks if dropped while holding it.
+        let _guard = lock(&self.slot);
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    set_fake_now(Duration::ZERO);
+    let SlotPair {
+      mut core,
+      task: _task,
+    } = new_slot::<_, FakeSleep, _, ()>(
+      FakeInstant(Duration::ZERO),
+      Some(FakeInstant(Duration::from_secs(10))),
+      core::future::pending::<u32>(),
+      fake_now,
+    );
+
+    let slot_ref = Arc::clone(&core.handle.inner);
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let w1 = Waker::from(Arc::new(ReentrantWake {
+      slot: Arc::clone(&slot_ref),
+      dropped: Arc::clone(&dropped),
+    }));
+    let mut cx1 = Context::from_waker(&w1);
+    assert!(Pin::new(&mut core).poll_join(&mut cx1).is_pending());
+
+    // Re-polling with a waker that satisfies `will_wake` keeps the stored waker intact.
+    let w1_dup = w1.clone();
+    let mut cx1_dup = Context::from_waker(&w1_dup);
+    assert!(Pin::new(&mut core).poll_join(&mut cx1_dup).is_pending());
+    drop(w1_dup);
+    drop(w1);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    // Replacing with a distinct waker drops the first waker outside the slot lock.
+    let w2 = Waker::from(Arc::new(ReentrantWake {
+      slot: Arc::clone(&slot_ref),
+      dropped: Arc::clone(&dropped),
+    }));
+    let mut cx2 = Context::from_waker(&w2);
+    assert!(Pin::new(&mut core).poll_join(&mut cx2).is_pending());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+    // Dropping the handle releases the second waker outside the slot lock even while `_task` lives.
+    drop(w2);
+    drop(core);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+  }
 }

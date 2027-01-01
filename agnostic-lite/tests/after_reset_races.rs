@@ -358,4 +358,54 @@ mod smol_races {
       assert!(!ran.load(Ordering::SeqCst));
     });
   }
+
+  /// Polling a smol handle once with a custom `Wake` holding the sole sender of a oneshot channel
+  /// awaited by the task, then dropping that waker and detaching the handle, must drop the stored
+  /// waker so the detached task can finish.
+  #[test]
+  fn smol_detach_releases_polled_waker_so_task_finishes() {
+    use core::{
+      future::Future,
+      pin::Pin,
+      task::{Context, Waker},
+    };
+    use std::task::Wake;
+
+    struct HoldingWake(
+      #[allow(dead_code)] std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+    );
+
+    impl Wake for HoldingWake {
+      fn wake(self: Arc<Self>) {}
+    }
+
+    futures::executor::block_on(async {
+      let (tx, rx) = futures::channel::oneshot::channel::<()>();
+      let done = Arc::new(AtomicBool::new(false));
+      let done_t = Arc::clone(&done);
+
+      let mut h = SmolSpawner::spawn_after(Duration::ZERO, async move {
+        let _ = rx.await;
+        done_t.store(true, Ordering::SeqCst);
+      });
+
+      let waker = Waker::from(Arc::new(HoldingWake(std::sync::Mutex::new(Some(tx)))));
+      let mut cx = Context::from_waker(&waker);
+      assert!(Pin::new(&mut h).poll(&mut cx).is_pending());
+
+      drop(waker);
+      h.detach();
+
+      for _ in 0..200 {
+        if done.load(Ordering::SeqCst) {
+          break;
+        }
+        async_io::Timer::after(Duration::from_millis(5)).await;
+      }
+      assert!(
+        done.load(Ordering::SeqCst),
+        "detaching a polled handle must release its stored waker so the task finishes"
+      );
+    });
+  }
 }
