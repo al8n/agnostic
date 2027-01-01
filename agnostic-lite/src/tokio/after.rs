@@ -1,165 +1,33 @@
 use core::{
   pin::Pin,
-  sync::atomic::Ordering,
   task::{Context, Poll},
 };
 
-use std::sync::Arc;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::{
-  spawner::{AfterHandle, AfterHandleSignals, Canceled},
-  time::AsyncSleep,
   AfterHandleError, AsyncAfterSpawner,
-};
-use atomic_time::AtomicOptionDuration;
-use tokio::{
-  sync::{
-    mpsc,
-    oneshot::{channel, Sender},
-  },
-  task::{JoinError, JoinHandle},
+  after::{AfterControl, AfterCore, AfterTask},
+  spawner::{AfterHandle, Canceled},
 };
 
 use super::{super::RuntimeLite, *};
 
-pub(crate) struct Resetter {
-  duration: Arc<AtomicOptionDuration>,
-  tx: mpsc::UnboundedSender<()>,
-}
-
-impl Resetter {
-  pub(crate) fn new(duration: Arc<AtomicOptionDuration>, tx: mpsc::UnboundedSender<()>) -> Self {
-    Self { duration, tx }
-  }
-
-  pub(crate) fn reset(&self, duration: Duration) {
-    self.duration.store(Some(duration), Ordering::Release);
-  }
-}
-
-macro_rules! spawn_after {
-  ($spawn:ident, $sleep:ident -> ($instant:ident, $future:ident)) => {{
-    paste::paste! {
-      let (tx, rx) = channel::<()>();
-      let (reset_tx, mut reset_rx) = mpsc::unbounded_channel();
-      let signals = Arc::new(AfterHandleSignals::new());
-      let duration = Arc::new(AtomicOptionDuration::none());
-      let resetter = Resetter::new(duration.clone(), reset_tx);
-      let s1 = signals.clone();
-      let start = ::tokio::time::Instant::now();
-      let h = TokioRuntime::$spawn(async move {
-        let delay = TokioRuntime::$sleep($instant);
-        tokio::pin!(delay);
-        tokio::pin!(rx);
-        tokio::pin!($future);
-
-        loop {
-          tokio::select! {
-            biased;
-            canceled = &mut rx => {
-              if canceled.is_ok() {
-                return Err(Canceled);
-              }
-              delay.await;
-              s1.set_expired();
-              let res = $future.await;
-              s1.set_finished();
-              return Ok(res);
-            }
-            signal = reset_rx.recv() => {
-              if signal.is_some() {
-                if let Some(d) = duration.load(Ordering::Acquire) {
-                  let deadline = start + d;
-                  if deadline <= ::tokio::time::Instant::now() {
-                    s1.set_expired();
-
-                    tokio::select! {
-                      biased;
-                      canceled = &mut rx => {
-                        if canceled.is_ok() {
-                          return Err(Canceled);
-                        }
-                        let res = $future.await;
-                        s1.set_finished();
-                        return Ok(res);
-                      }
-                      res = &mut $future => {
-                        s1.set_finished();
-                        return Ok(res);
-                      }
-                    }
-                  } else {
-                    delay.as_mut().reset(deadline);
-                  }
-                }
-              } else {
-                delay.await;
-                s1.set_expired();
-                let res = $future.await;
-                s1.set_finished();
-                return Ok(res);
-              }
-            }
-            _ = &mut delay => {
-              s1.set_expired();
-
-              tokio::select! {
-                biased;
-                canceled = &mut rx => {
-                  if canceled.is_ok() {
-                    return Err(Canceled);
-                  }
-                  delay.await;
-                  s1.set_expired();
-                  let res = $future.await;
-                  s1.set_finished();
-                  return Ok(res);
-                }
-                res = &mut $future => {
-                  s1.set_finished();
-                  return Ok(res);
-                }
-              }
-            }
-          }
-        }
-      });
-
-      TokioAfterHandle {
-        handle: h,
-        signals,
-        resetter,
-        tx,
-      }
-    }
-  }};
-}
-
-/// The handle return by [`RuntimeLite::spawn_after`] or [`RuntimeLite::spawn_after_at`]
+/// The handle returned by [`RuntimeLite::spawn_after`] or [`RuntimeLite::spawn_after_at`].
 #[pin_project::pin_project]
 pub struct TokioAfterHandle<O>
 where
   O: 'static,
 {
   #[pin]
-  handle: JoinHandle<Result<O, Canceled>>,
-  signals: Arc<AfterHandleSignals>,
-  resetter: Resetter,
-  tx: Sender<()>,
+  core: AfterCore<::tokio::time::Instant, JoinHandle<Result<O, Canceled>>>,
 }
 
 impl<O: 'static> Future for TokioAfterHandle<O> {
   type Output = Result<O, AfterHandleError<JoinError>>;
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let this = self.project();
-    match this.handle.poll(cx) {
-      Poll::Ready(v) => match v {
-        Ok(v) => Poll::Ready(v.map_err(|_| AfterHandleError::Canceled)),
-        Err(e) => Poll::Ready(Err(AfterHandleError::Join(e))),
-      },
-      Poll::Pending => Poll::Pending,
-    }
+    self.project().core.poll_join(cx)
   }
 }
 
@@ -170,38 +38,47 @@ where
   type JoinError = AfterHandleError<JoinError>;
 
   async fn cancel(self) -> Option<Result<O, Self::JoinError>> {
-    if self.signals.is_finished() {
-      return Some(
-        self
-          .handle
-          .await
-          .map_err(AfterHandleError::Join)
-          .and_then(|v| v.map_err(|_| AfterHandleError::Canceled)),
-      );
-    }
-
-    let _ = self.tx.send(());
-    None
+    self.core.cancel().await
   }
 
   fn reset(&self, duration: core::time::Duration) {
-    self.resetter.reset(duration);
-    let _ = self.resetter.tx.send(());
+    self.core.reset(duration);
   }
 
   #[inline]
   fn abort(self) {
-    self.handle.abort();
+    self.core.abort_with(|h| h.abort());
   }
 
   #[inline]
   fn is_expired(&self) -> bool {
-    self.signals.is_expired()
+    self.core.is_expired()
   }
 
   #[inline]
   fn is_finished(&self) -> bool {
-    self.signals.is_finished()
+    self.core.is_finished()
+  }
+}
+
+fn spawn_after_inner<F>(
+  start: ::tokio::time::Instant,
+  deadline: Option<::tokio::time::Instant>,
+  future: F,
+) -> TokioAfterHandle<F::Output>
+where
+  F::Output: Send + 'static,
+  F: Future + Send + 'static,
+{
+  let control = AfterControl::new(start, deadline);
+  let task = AfterTask::<_, TokioSleep, _>::new(
+    std::sync::Arc::clone(&control),
+    future,
+    ::tokio::time::Instant::now,
+  );
+  let handle = TokioRuntime::spawn(task);
+  TokioAfterHandle {
+    core: AfterCore::new(control, handle),
   }
 }
 
@@ -218,7 +95,8 @@ impl AsyncAfterSpawner for TokioSpawner {
     F::Output: Send + 'static,
     F: Future + Send + 'static,
   {
-    Self::spawn_after_at(::tokio::time::Instant::now() + duration, future)
+    let start = ::tokio::time::Instant::now();
+    spawn_after_inner(start, start.checked_add(duration), future)
   }
 
   fn spawn_after_at<F>(instant: Self::Instant, future: F) -> Self::JoinHandle<F::Output>
@@ -226,7 +104,7 @@ impl AsyncAfterSpawner for TokioSpawner {
     F::Output: Send + 'static,
     F: Future + Send + 'static,
   {
-    spawn_after!(spawn, sleep_until -> (instant, future))
+    spawn_after_inner(::tokio::time::Instant::now(), Some(instant), future)
   }
 }
 

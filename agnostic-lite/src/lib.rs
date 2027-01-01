@@ -130,6 +130,13 @@ macro_rules! cfg_linux {
 #[macro_use]
 mod spawner;
 
+#[cfg(all(
+  feature = "time",
+  feature = "std",
+  any(feature = "tokio", feature = "smol", feature = "wasm")
+))]
+mod after;
+
 /// Concrete runtime implementations based on [`tokio`] runtime.
 ///
 /// [`tokio`]: https://docs.rs/tokio
