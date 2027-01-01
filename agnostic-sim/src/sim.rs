@@ -21,10 +21,7 @@ use crate::{
   options::Options,
   rng::{between, nanos},
   task::SimJoinError,
-  tcp::{
-    close_endpoint_mode_locked, handle_tcp_connect, handle_tcp_deliver, handle_tcp_down_timeout,
-    wake_all,
-  },
+  tcp::{LetGo, arrive, give_up, handle_tcp_connect, let_go, look_again, wake_all},
   udp::{handle_udp_deliver, handle_udp_refused},
   world::{
     BOOT, Due, MAIN, Note, Run, SCENARIO_HOST, Shared, Task, World, enter, leave, lock,
@@ -447,16 +444,12 @@ fn process_due(run: &Run) {
               retries_left,
               &mut wakers,
             ),
-            NetEvent::TcpDeliver {
-              src_id,
-              dst_id,
-              segment,
-              wire_len,
-            } => handle_tcp_deliver(st, src_id, dst_id, segment, wire_len, &mut wakers),
-            NetEvent::TcpDownTimeout {
-              endpoint_id,
-              stuck_since,
-            } => handle_tcp_down_timeout(st, endpoint_id, stuck_since, &mut wakers),
+            NetEvent::TcpArrive { stream, line } => arrive(st, stream, line, &mut wakers),
+            NetEvent::TcpGiveUp {
+              stream,
+              line,
+              since,
+            } => give_up(st, stream, line, since, &mut wakers),
             NetEvent::UdpDeliver {
               src_id,
               from,
@@ -647,25 +640,44 @@ fn teardown_host(run: &Run, host_id: u64, silent: bool) {
           wakers.push(w);
         }
         for pending in ln.queue {
-          close_endpoint_mode_locked(st, pending.server_stream_id, !silent, silent, &mut wakers);
+          if let Some(s) = st.net.tcp_streams.get_mut(&pending.stream_id) {
+            s.ends[1].handles = 0;
+            if !silent {
+              s.ends[1].linger = Some(Duration::ZERO);
+            }
+          }
+          let_go(
+            st,
+            pending.stream_id,
+            1,
+            if silent { LetGo::Power } else { LetGo::Kill },
+            &mut wakers,
+          );
         }
       }
     }
 
-    let endpoint_ids: Vec<u64> = st
+    let stream_ends: Vec<(u64, usize)> = st
       .net
-      .tcp_endpoints
+      .tcp_streams
       .iter()
-      .filter_map(|(&id, ep)| (ep.host_id == host_id).then_some(id))
+      .flat_map(|(&sid, s)| {
+        (0..2)
+          .filter(move |&side| s.ends[side].host == host_id && s.ends[side].handles > 0)
+          .map(move |side| (sid, side))
+      })
       .collect();
-    for eid in endpoint_ids {
-      let force_reset = !silent
-        && st
-          .net
-          .tcp_endpoints
-          .get(&eid)
-          .is_some_and(|e| !e.read_buf.is_empty() || e.linger == Some(Duration::ZERO));
-      close_endpoint_mode_locked(st, eid, force_reset, silent, &mut wakers);
+    for (sid, side) in stream_ends {
+      if let Some(s) = st.net.tcp_streams.get_mut(&sid) {
+        s.ends[side].handles = 0;
+      }
+      let_go(
+        st,
+        sid,
+        side,
+        if silent { LetGo::Power } else { LetGo::Kill },
+        &mut wakers,
+      );
     }
 
     let udp_ids: Vec<u64> = st
@@ -715,7 +727,8 @@ fn start_host(run: &Run, host_id: u64) {
     return;
   };
 
-  let task_id = run.shared.with(|st| {
+  let (task_id, wakers) = run.shared.with(|st| {
+    let mut wakers = Vec::new();
     let tid = st.new_task_on(host_id);
     if let Some(h) = st.hosts.get_mut(&host_id) {
       h.alive = true;
@@ -724,8 +737,10 @@ fn start_host(run: &Run, host_id: u64) {
       h.generation = h.generation.wrapping_add(1);
       h.root_task = Some(tid);
     }
-    tid
+    look_again(st, &mut wakers);
+    (tid, wakers)
   });
+  wake_all(wakers);
   let waker = run.shared.waker(task_id);
   run.tasks.borrow_mut().insert(
     task_id,

@@ -22,7 +22,7 @@ use crate::{
   options::Options,
   rng::{Dice, Digest, Xoshiro, between, nanos},
   task::SimJoinError,
-  tcp::flush_down_segments_locked,
+  tcp::{look_again, wake_all},
 };
 
 /// A run begins with the machine up for a day, or an `Instant` an hour ago would not exist.
@@ -540,32 +540,41 @@ impl World {
 
   /// Sets the default fault/timing [`Plan`] for every simulated link.
   pub fn set_plan(&self, plan: Plan) {
-    self.shared.with(|st| {
+    let wakers = self.shared.with(|st| {
+      let mut wakers = Vec::new();
       st.net.default_plan = plan;
       st.net.links.clear();
-      flush_down_segments_locked(st, None, None);
+      look_again(st, &mut wakers);
+      wakers
     });
+    wake_all(wakers);
   }
 
   /// Sets the directional [`Plan`] for packets travelling from `from` to `to`.
   pub fn set_plan_between_addrs(&self, from: std::net::IpAddr, to: std::net::IpAddr, plan: Plan) {
-    self.shared.with(|st| {
+    let wakers = self.shared.with(|st| {
+      let mut wakers = Vec::new();
       st.net.links.insert((from, to), plan);
-      flush_down_segments_locked(st, Some(from), Some(to));
+      look_again(st, &mut wakers);
+      wakers
     });
+    wake_all(wakers);
   }
 
   /// Restores healthy links everywhere, resumes all held hosts, and allows `fill_random` again.
   pub fn heal(&self) {
-    self.shared.with(|st| {
+    let wakers = self.shared.with(|st| {
+      let mut wakers = Vec::new();
       st.no_chance = false;
       st.net.default_plan = Plan::new();
       st.net.links.clear();
       for h in st.hosts.values_mut() {
         h.held = false;
       }
-      flush_down_segments_locked(st, None, None);
+      look_again(st, &mut wakers);
+      wakers
     });
+    wake_all(wakers);
   }
 
   /// Creates and starts a simulated machine running `program`. The closure may be called again
@@ -613,26 +622,28 @@ impl World {
 
   /// Sets the directional link [`Plan`] from host `from` to host `to` (both IPv4 and IPv6).
   pub fn set_plan_between(&self, from: &Host, to: &Host, plan: Plan) {
-    self.shared.with(|st| {
+    let wakers = self.shared.with(|st| {
+      let mut wakers = Vec::new();
       let Some((fv4, fv6)) = st
         .hosts
         .get(&from.id)
         .map(|h| (IpAddr::V4(h.v4), IpAddr::V6(h.v6)))
       else {
-        return;
+        return wakers;
       };
       let Some((tv4, tv6)) = st
         .hosts
         .get(&to.id)
         .map(|h| (IpAddr::V4(h.v4), IpAddr::V6(h.v6)))
       else {
-        return;
+        return wakers;
       };
       st.net.links.insert((fv4, tv4), plan.clone());
       st.net.links.insert((fv6, tv6), plan);
-      flush_down_segments_locked(st, Some(fv4), Some(tv4));
-      flush_down_segments_locked(st, Some(fv6), Some(tv6));
+      look_again(st, &mut wakers);
+      wakers
     });
+    wake_all(wakers);
   }
 
   /// Registers DNS addresses for `host_name` in the simulator's resolver. Passing an empty
@@ -685,13 +696,16 @@ impl World {
           });
         }
       }
-      for ep in st.net.tcp_endpoints.values() {
-        if ep.host_id != SCENARIO_HOST {
-          out.push(Living {
-            host: host_name(st, ep.host_id),
-            kind: "tcp_stream",
-            detail: format!("{}->{}", ep.local_addr, ep.peer_addr),
-          });
+      for s in st.net.tcp_streams.values() {
+        for side in 0..2 {
+          let end = &s.ends[side];
+          if end.handles > 0 && end.host != SCENARIO_HOST {
+            out.push(Living {
+              host: host_name(st, end.host),
+              kind: "tcp_stream",
+              detail: format!("{}->{}", end.address, s.ends[1 - side].address),
+            });
+          }
         }
       }
       for sock in st.net.udp_sockets.values() {

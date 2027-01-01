@@ -219,7 +219,7 @@ const EPHEMERAL_SPAN: u64 = 32_768;
 
 /// An inbound TCP connection waiting in a listener's accept queue.
 pub(crate) struct PendingAccept {
-  pub(crate) server_stream_id: u64,
+  pub(crate) stream_id: u64,
   pub(crate) peer_addr: SocketAddr,
 }
 
@@ -234,45 +234,69 @@ pub(crate) struct ListenerState {
   pub(crate) accept_waker: Option<Waker>,
 }
 
-/// What a single TCP stream endpoint owns.
-pub(crate) struct Endpoint {
-  #[allow(dead_code)]
-  pub(crate) id: u64,
-  pub(crate) host_id: u64,
-  pub(crate) peer_id: Option<u64>,
-  pub(crate) local_addr: SocketAddr,
-  pub(crate) peer_addr: SocketAddr,
-  pub(crate) refs: usize,
-  pub(crate) read_refs: usize,
-  pub(crate) read_open: bool,
-  pub(crate) write_open: bool,
-  pub(crate) peer_fin: bool,
-  pub(crate) peer_reset: bool,
-  pub(crate) reset_error_delivered: bool,
-  pub(crate) timed_out: bool,
-  pub(crate) read_buf: VecDeque<u8>,
-  /// Bytes still in transit toward our peer (counts against peer's receive buffer).
-  pub(crate) in_flight_out: usize,
-  /// When the first unacknowledged byte was sent while the link was down.
-  pub(crate) write_stuck_since: Option<Duration>,
-  pub(crate) down_timeout: Duration,
-  /// Time until which this endpoint's outgoing direction is serialized/stalled.
-  pub(crate) send_busy_until: Duration,
-  /// Monotonic arrival floor for stream pieces so TCP never reorders bytes.
-  pub(crate) last_send_arrival: Duration,
-  pub(crate) read_waker: Option<Waker>,
-  pub(crate) write_waker: Option<Waker>,
+/// Stays in the table until both ends have no handles, are no longer `Open`, and neither line has
+/// anything under way.
+pub(crate) struct StreamState {
+  pub(crate) ends: [End; 2],
+  /// `lines[i]` carries what `ends[i]` writes toward `ends[1 - i]`.
+  pub(crate) lines: [Line; 2],
+}
+
+pub(crate) struct End {
+  pub(crate) host: u64,
+  pub(crate) address: SocketAddr,
+  pub(crate) handles: usize,
+  pub(crate) writing: bool,
+  pub(crate) reading: bool,
+  pub(crate) is: Is,
   pub(crate) ttl: u32,
   pub(crate) nodelay: bool,
   pub(crate) linger: Option<Duration>,
   pub(crate) only_v6: bool,
-  pub(crate) held_while_down: Vec<TcpSegment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Is {
+  Open,
+  /// It has heard a reset.
+  Reset {
+    told: bool,
+  },
+  /// Its system has given up.
+  TimedOut,
+  /// Let go, with a farewell.
+  Gone,
+  /// Its machine lost its power, or knows nothing of the stream any more.
+  Forgotten,
+}
+
+pub(crate) struct Line {
+  /// Written, in order, not yet arrived.
+  pub(crate) under_way: VecDeque<Piece>,
+  /// Arrived, not yet read.
+  pub(crate) arrived: VecDeque<u8>,
+  /// The end (`FIN`) has arrived.
+  pub(crate) ended: bool,
+  pub(crate) busy_until: Duration,
+  pub(crate) last_arrival: Duration,
+  pub(crate) stuck_since: Option<Duration>,
+  pub(crate) give_up_after: Duration,
+  pub(crate) arrive_key: Option<(Duration, u64)>,
+  pub(crate) give_up_key: Option<(Duration, u64)>,
+  pub(crate) read_waker: Option<Waker>,
+  pub(crate) write_waker: Option<Waker>,
+}
+
+pub(crate) struct Piece {
+  pub(crate) what: What,
+  /// `None`: waits for the line to recover.
+  pub(crate) due: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum TcpSegment {
-  Data(Vec<u8>),
-  Fin,
+pub(crate) enum What {
+  Octets(Vec<u8>),
+  End,
   Reset,
 }
 
@@ -322,18 +346,13 @@ pub(crate) enum NetEvent {
     target: SocketAddr,
     retries_left: u8,
   },
-  /// A TCP segment arrives at `dst_id`.
-  TcpDeliver {
-    src_id: u64,
-    dst_id: u64,
-    segment: TcpSegment,
-    /// Bytes credited back to `src_id.in_flight_out`.
-    wire_len: usize,
-  },
-  /// A TCP write-timeout fires while the link has remained down for too long.
-  TcpDownTimeout {
-    endpoint_id: u64,
-    stuck_since: Duration,
+  /// The first piece on `stream`'s `line` arrives at its peer.
+  TcpArrive { stream: u64, line: usize },
+  /// A TCP write-timeout fires while `stream`'s `line` has remained cut for too long.
+  TcpGiveUp {
+    stream: u64,
+    line: usize,
+    since: Duration,
   },
   /// A UDP datagram arrives at `to`.
   UdpDeliver {
@@ -352,7 +371,7 @@ pub(crate) struct NetState {
   pub(crate) links: BTreeMap<(IpAddr, IpAddr), Plan>,
   pub(crate) tcp_listeners: BTreeMap<u64, ListenerState>,
   pub(crate) tcp_bind_index: BTreeMap<SocketAddr, u64>,
-  pub(crate) tcp_endpoints: BTreeMap<u64, Endpoint>,
+  pub(crate) tcp_streams: BTreeMap<u64, StreamState>,
   pub(crate) tcp_connects: BTreeMap<u64, ConnectOutcome>,
   pub(crate) udp_sockets: BTreeMap<u64, UdpState>,
   /// Bind index: supports SO_REUSEPORT groups (`Vec<u64>` of socket IDs sharing `addr`).
@@ -376,7 +395,7 @@ impl NetState {
       links: BTreeMap::new(),
       tcp_listeners: BTreeMap::new(),
       tcp_bind_index: BTreeMap::new(),
-      tcp_endpoints: BTreeMap::new(),
+      tcp_streams: BTreeMap::new(),
       tcp_connects: BTreeMap::new(),
       udp_sockets: BTreeMap::new(),
       udp_bind_index: BTreeMap::new(),
