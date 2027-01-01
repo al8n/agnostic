@@ -234,6 +234,73 @@ mod tokio_races {
     assert_eq!(handle.await.unwrap(), 123);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
   }
+
+  fn max_checked_add_duration(start: tokio::time::Instant) -> Duration {
+    let mut lo: u128 = 0;
+    let mut hi: u128 = u128::from(u64::MAX) * 1_000_000_000 + 999_999_999;
+    while lo < hi {
+      let mid = lo + (hi - lo).div_ceil(2);
+      let secs = (mid / 1_000_000_000) as u64;
+      let nanos = (mid % 1_000_000_000) as u32;
+      if start.checked_add(Duration::new(secs, nanos)).is_some() {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    Duration::new((lo / 1_000_000_000) as u64, (lo % 1_000_000_000) as u32)
+  }
+
+  /// A deadline at the greatest duration for which `checked_add` succeeds leaves no rounding
+  /// headroom for Tokio's timer wheel; both `reset` and `spawn_after` must treat it as "never"
+  /// without panicking so a later reset runs the task once.
+  #[tokio::test(start_paused = true)]
+  async fn near_max_deadline_survives_rounding_and_accepts_reset() {
+    let start = tokio::time::Instant::now();
+    let max_d = max_checked_add_duration(start);
+    assert!(start.checked_add(max_d).is_some());
+
+    // 1. Reset an armed timer to `max_d`, then pull it back to a near deadline.
+    let runs = Arc::new(AtomicUsize::new(0));
+    let runs_t = Arc::clone(&runs);
+    let handle = TokioSpawner::spawn_after(Duration::from_secs(1), async move {
+      runs_t.fetch_add(1, Ordering::SeqCst);
+      55u32
+    });
+    tokio::task::yield_now().await;
+    handle.reset(max_d);
+    for _ in 0..4 {
+      tokio::task::yield_now().await;
+    }
+    assert!(!handle.is_finished());
+    assert!(!handle.is_expired());
+
+    handle.reset(Duration::from_secs(2));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(handle.await.unwrap(), 55);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // 2. Spawn directly at the greatest representable duration, then reset to a near deadline.
+    let start2 = tokio::time::Instant::now();
+    let max_d2 = max_checked_add_duration(start2);
+    assert!(start2.checked_add(max_d2).is_some());
+    let runs2 = Arc::new(AtomicUsize::new(0));
+    let runs2_t = Arc::clone(&runs2);
+    let handle2 = TokioSpawner::spawn_after(max_d2, async move {
+      runs2_t.fetch_add(1, Ordering::SeqCst);
+      66u32
+    });
+    for _ in 0..4 {
+      tokio::task::yield_now().await;
+    }
+    assert!(!handle2.is_finished());
+    assert!(!handle2.is_expired());
+
+    handle2.reset(Duration::from_secs(3));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(handle2.await.unwrap(), 66);
+    assert_eq!(runs2.load(Ordering::SeqCst), 1);
+  }
 }
 
 #[cfg(feature = "smol")]
