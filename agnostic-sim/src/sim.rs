@@ -21,7 +21,10 @@ use crate::{
   options::Options,
   rng::{between, nanos},
   task::SimJoinError,
-  tcp::{LetGo, arrive, give_up, handle_tcp_connect, let_go, look_again, wake_all},
+  tcp::{
+    LetGo, arrive, give_up, handle_tcp_connect, handle_tcp_rebind_reset, let_go, look_again,
+    wake_all,
+  },
   udp::{handle_udp_deliver, handle_udp_refused},
   world::{
     BOOT, Due, MAIN, Note, Run, SCENARIO_HOST, Shared, Task, World, enter, leave, lock,
@@ -523,13 +526,17 @@ fn process_due(run: &Run) {
               line,
               since,
             } => give_up(st, stream, line, since, &mut wakers),
+            NetEvent::TcpRebindReset { stream, end } => {
+              handle_tcp_rebind_reset(st, stream, end, &mut wakers)
+            }
             NetEvent::UdpDeliver {
+              src_host,
               src_id,
               from,
               to,
               data,
               ecn,
-            } => handle_udp_deliver(st, src_id, from, to, data, ecn, &mut wakers),
+            } => handle_udp_deliver(st, src_host, src_id, from, to, data, ecn, &mut wakers),
             NetEvent::UdpRefused { src_id } => handle_udp_refused(st, src_id, &mut wakers),
           }
           wakers
@@ -654,8 +661,8 @@ fn teardown_host(run: &Run, host_id: u64, silent: bool) {
       .collect();
     for lid in listener_ids {
       if let Some(mut ln) = st.net.tcp_listeners.remove(&lid) {
-        if st.net.tcp_bind_index.get(&ln.addr) == Some(&lid) {
-          st.net.tcp_bind_index.remove(&ln.addr);
+        if st.net.tcp_bind_index.get(&(ln.host_id, ln.addr)) == Some(&lid) {
+          st.net.tcp_bind_index.remove(&(ln.host_id, ln.addr));
         }
         if let Some(w) = ln.accept_waker.take() {
           wakers.push(w);
@@ -709,10 +716,10 @@ fn teardown_host(run: &Run, host_id: u64, silent: bool) {
       .collect();
     for uid in udp_ids {
       if let Some(mut sock) = st.net.udp_sockets.remove(&uid) {
-        if let Some(list) = st.net.udp_bind_index.get_mut(&sock.addr) {
+        if let Some(list) = st.net.udp_bind_index.get_mut(&(sock.host_id, sock.addr)) {
           list.retain(|&entry| entry != uid);
           if list.is_empty() {
-            st.net.udp_bind_index.remove(&sock.addr);
+            st.net.udp_bind_index.remove(&(sock.host_id, sock.addr));
           }
         }
         if let Some(w) = sock.recv_waker.take() {

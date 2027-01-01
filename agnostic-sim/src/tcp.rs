@@ -19,8 +19,8 @@ use futures_util::stream::Stream;
 
 use crate::{
   host::{
-    current_host_id, host_default_ip, host_is_alive, host_is_silent, host_unreachable,
-    resolve_bind_addr,
+    current_host_id, external_from_addr, host_default_ip, host_is_alive, host_is_dark,
+    host_is_silent, host_plan_ip, resolve_bind_addr, route_host, to_internal_addr,
   },
   net::{
     ConnectOutcome, DEFAULT_BACKLOG, End, Is, Line, ListenerState, NetEvent, NetState,
@@ -130,8 +130,8 @@ impl Drop for SimTcpListener {
         false
       };
       if remove && let Some(ln) = st.net.tcp_listeners.remove(&self.id) {
-        if st.net.tcp_bind_index.get(&ln.addr) == Some(&self.id) {
-          st.net.tcp_bind_index.remove(&ln.addr);
+        if st.net.tcp_bind_index.get(&(ln.host_id, ln.addr)) == Some(&self.id) {
+          st.net.tcp_bind_index.remove(&(ln.host_id, ln.addr));
         }
         for pending in ln.queue {
           if let Some(s) = st.net.tcp_streams.get_mut(&pending.stream_id) {
@@ -246,16 +246,16 @@ impl TcpListener for SimTcpListener {
         }
         let candidate = resolve_bind_addr(st, host_id, raw_candidate)?;
         let actual_addr = if candidate.port() == 0 {
-          let Some(ephemeral) = st.net.alloc_tcp_ephemeral(candidate.ip()) else {
+          let Some(ephemeral) = st.net.alloc_tcp_ephemeral(host_id, candidate.ip()) else {
             return Err(io::Error::new(
               io::ErrorKind::AddrNotAvailable,
               "no ephemeral ports available",
             ));
           };
-          st.net.release_tcp_addr(ephemeral);
+          st.net.release_tcp_addr(host_id, ephemeral);
           ephemeral
         } else {
-          if st.net.tcp_addr_conflicts(candidate) {
+          if st.net.tcp_addr_conflicts(host_id, candidate) {
             return Err(io::Error::new(
               io::ErrorKind::AddrInUse,
               format!("address already in use: {candidate}"),
@@ -264,13 +264,14 @@ impl TcpListener for SimTcpListener {
           candidate
         };
         let id = st.next_id();
-        st.net.tcp_bind_index.insert(actual_addr, id);
+        st.net.tcp_bind_index.insert((host_id, actual_addr), id);
         st.net.tcp_listeners.insert(
           id,
           ListenerState {
             host_id,
             addr: actual_addr,
             ttl: 64,
+            only_v6: false,
             ref_count: 1,
             closed: false,
             backlog: DEFAULT_BACKLOG,
@@ -893,15 +894,7 @@ fn end_local_addr(shared: &Shared, stream: u64, side: usize) -> io::Result<Socke
 }
 
 fn end_peer_addr(shared: &Shared, stream: u64, side: usize) -> io::Result<SocketAddr> {
-  shared.with(|st| {
-    let s = st
-      .net
-      .tcp_streams
-      .get(&stream)
-      .filter(|s| !matches!(s.ends[side].is, Is::Gone | Is::Forgotten))
-      .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream closed"))?;
-    Ok(s.ends[1 - side].address)
-  })
+  shared.with(|st| Ok(live_end(st, stream, side)?.peer_address))
 }
 
 async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result<SimTcpStream> {
@@ -913,20 +906,20 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
         "host is not alive",
       ));
     }
-    let target = if raw_target.ip().is_unspecified() && client_host_id != SCENARIO_HOST {
-      SocketAddr::new(
-        host_default_ip(st, client_host_id, raw_target.is_ipv6()),
-        raw_target.port(),
-      )
-    } else {
+    let dst_host = route_host(st, client_host_id, raw_target);
+    let target = if raw_target.ip().is_unspecified() {
       NetState::canonical_target(raw_target)
+    } else {
+      raw_target
     };
-    let local_ip = if client_host_id != SCENARIO_HOST {
+    let local_ip = if dst_host == Some(client_host_id) && target.ip().is_loopback() {
+      NetState::default_local_ip(target)
+    } else if client_host_id != SCENARIO_HOST {
       host_default_ip(st, client_host_id, target.is_ipv6())
     } else {
       NetState::default_local_ip(target)
     };
-    let Some(client_addr) = st.net.alloc_tcp_ephemeral(local_ip) else {
+    let Some(client_addr) = st.net.alloc_tcp_ephemeral(client_host_id, local_ip) else {
       return Err(io::Error::new(
         io::ErrorKind::AddrNotAvailable,
         "no ephemeral ports available",
@@ -940,12 +933,15 @@ async fn connect_one(shared: &Arc<Shared>, raw_target: SocketAddr) -> io::Result
         waker: None,
       },
     );
-    let plan_fwd = st.net.plan_for(client_addr.ip(), target.ip());
-    let plan_rev = st.net.plan_for(target.ip(), client_addr.ip());
-    let is_cut = line_cut_between(st, client_addr.ip(), target.ip(), None);
+    let is_cut = line_cut_for_connect(st, client_host_id, client_addr.ip(), dst_host, target.ip());
     let delay = if is_cut {
       st.net.draw_connect_timeout()
     } else {
+      let dh = dst_host.unwrap_or(SCENARIO_HOST);
+      let src_ip = host_plan_ip(st, client_host_id, client_addr.ip());
+      let dst_ip = host_plan_ip(st, dh, target.ip());
+      let plan_fwd = st.net.plan_for_hosts(client_host_id, src_ip, dh, dst_ip);
+      let plan_rev = st.net.plan_for_hosts(dh, dst_ip, client_host_id, src_ip);
       st.net
         .draw_delay(&plan_fwd)
         .saturating_add(st.net.draw_delay(&plan_rev))
@@ -1049,14 +1045,16 @@ fn poll_read_id(
   let other = 1 - side;
   let (poll, wakers, old_waker, again) = shared.with(|st| {
     let mut wakers = Vec::new();
-    let Some((reading, state, arrived_len, ended, local_ip, peer_ip)) =
+    let Some((reading, state, arrived_len, ended, local_host, local_ip, peer_host, peer_ip)) =
       st.net.tcp_streams.get(&stream).map(|s| {
         (
           s.ends[side].reading,
           s.ends[side].is,
           s.lines[other].arrived.len(),
           s.lines[other].ended,
+          s.ends[side].host,
           s.ends[side].address.ip(),
+          s.ends[other].host,
           s.ends[other].address.ip(),
         )
       })
@@ -1118,7 +1116,9 @@ fn poll_read_id(
     }
 
     if arrived_len > 0 {
-      let plan_rev = st.net.plan_for(peer_ip, local_ip);
+      let src_ip = host_plan_ip(st, peer_host, peer_ip);
+      let dst_ip = host_plan_ip(st, local_host, local_ip);
+      let plan_rev = st.net.plan_for_hosts(peer_host, src_ip, local_host, dst_ip);
       if plan_rev.cuts && !peek && st.net.link_rng.below(4) == 0 {
         st.count("tcp read cut (Pending)");
         return (Poll::Pending, wakers, None, true);
@@ -1261,9 +1261,15 @@ fn poll_write_id(
       return (Poll::Ready(Ok(0)), wakers, None, false);
     }
 
+    let local_host = s.ends[side].host;
     let local_ip = s.ends[side].address.ip();
+    let peer_host = s.ends[1 - side].host;
     let peer_ip = s.ends[1 - side].address.ip();
-    let plan = st.net.plan_for(local_ip, peer_ip);
+    let src_plan_ip = host_plan_ip(st, local_host, local_ip);
+    let dst_plan_ip = host_plan_ip(st, peer_host, peer_ip);
+    let plan = st
+      .net
+      .plan_for_hosts(local_host, src_plan_ip, peer_host, dst_plan_ip);
     let room = line_room(
       &st.net.tcp_streams.get(&stream).unwrap().lines[side],
       plan.buffer,
@@ -1366,25 +1372,43 @@ fn maybe_gc_stream(st: &mut State, stream_id: u64) {
   }
 }
 
-fn line_cut_between(st: &State, src_ip: IpAddr, dst_ip: IpAddr, dst_host: Option<u64>) -> bool {
-  if st.net.plan_for(src_ip, dst_ip).down || st.net.plan_for(dst_ip, src_ip).down {
+fn line_cut_for_connect(
+  st: &State,
+  src_host: u64,
+  src_ip: IpAddr,
+  dst_host: Option<u64>,
+  dst_ip: IpAddr,
+) -> bool {
+  let Some(dh) = dst_host else {
+    return true;
+  };
+  if host_is_dark(st, dh) {
     return true;
   }
-  match dst_host {
-    Some(SCENARIO_HOST) => false,
-    Some(hid) => st.hosts.get(&hid).is_some_and(|h| h.dead_silently),
-    None => host_unreachable(st, dst_ip),
-  }
+  let s_ip = host_plan_ip(st, src_host, src_ip);
+  let d_ip = host_plan_ip(st, dh, dst_ip);
+  st.net.plan_for_hosts(src_host, s_ip, dh, d_ip).down
+    || st.net.plan_for_hosts(dh, d_ip, src_host, s_ip).down
 }
 
-/// 1. Whether `line` of `stream_id` is currently cut (either direction down or destination dark).
+/// 1. Whether `line` of `stream_id` is currently cut (either direction down, destination dark,
+/// or destination parted by `rebind`).
 pub(crate) fn cut(st: &State, stream_id: u64, line: usize) -> bool {
   let Some(s) = st.net.tcp_streams.get(&stream_id) else {
     return true;
   };
   let src = &s.ends[line];
   let dst = &s.ends[1 - line];
-  line_cut_between(st, src.address.ip(), dst.address.ip(), Some(dst.host))
+  if dst.rebound {
+    return true;
+  }
+  line_cut_for_connect(
+    st,
+    src.host,
+    src.address.ip(),
+    Some(dst.host),
+    dst.address.ip(),
+  )
 }
 
 /// 2. Enqueues `what` onto `lines[line]` of `stream_id`. Returns `true` if the piece entered the
@@ -1426,10 +1450,12 @@ pub(crate) fn send(st: &mut State, stream_id: u64, line: usize, what: What) -> b
     return true;
   }
 
-  let (src_ip, dst_ip, mut busy, last_arrival) = {
+  let (src_host, src_ip, dst_host, dst_ip, mut busy, last_arrival) = {
     let s = st.net.tcp_streams.get(&stream_id).unwrap();
     (
+      s.ends[line].host,
       s.ends[line].address.ip(),
+      s.ends[1 - line].host,
       s.ends[1 - line].address.ip(),
       s.lines[line].busy_until,
       s.lines[line].last_arrival,
@@ -1439,7 +1465,9 @@ pub(crate) fn send(st: &mut State, stream_id: u64, line: usize, what: What) -> b
     What::Octets(b) => b.len(),
     What::End | What::Reset => 0,
   };
-  let plan = st.net.plan_for(src_ip, dst_ip);
+  let s_ip = host_plan_ip(st, src_host, src_ip);
+  let d_ip = host_plan_ip(st, dst_host, dst_ip);
+  let plan = st.net.plan_for_hosts(src_host, s_ip, dst_host, d_ip);
   let now = st.now;
   let arrival = st
     .net
@@ -1545,7 +1573,45 @@ pub(crate) fn arrive(st: &mut State, stream_id: u64, line: usize, wakers: &mut V
   }
 
   let dst = 1 - line;
-  let dst_state = st.net.tcp_streams.get(&stream_id).unwrap().ends[dst].is;
+  let (src_rebound, src_host, src_ip, dst_host, dst_ip, dst_state) = {
+    let s = st.net.tcp_streams.get(&stream_id).unwrap();
+    (
+      s.ends[line].rebound,
+      s.ends[line].host,
+      s.ends[line].address.ip(),
+      s.ends[dst].host,
+      s.ends[dst].address.ip(),
+      s.ends[dst].is,
+    )
+  };
+  if src_rebound {
+    // Rebound sender's packet reaches peer from an unknown address: peer ignores it on its own
+    // stream and answers directly with a reset back to the sender's new NAT mapping.
+    if matches!(piece.what, What::Octets(_))
+      && let Some(s) = st.net.tcp_streams.get_mut(&stream_id)
+      && let Some(w) = s.lines[line].write_waker.take()
+    {
+      wakers.push(w);
+    }
+    if !matches!(piece.what, What::Reset) && !host_is_dark(st, dst_host) {
+      let d_ip = host_plan_ip(st, dst_host, dst_ip);
+      let s_ip = host_plan_ip(st, src_host, src_ip);
+      let plan_rev = st.net.plan_for_hosts(dst_host, d_ip, src_host, s_ip);
+      if !plan_rev.down {
+        let at = st.now.saturating_add(st.net.draw_delay(&plan_rev));
+        let key = (at, st.next_id());
+        st.due.insert(
+          key,
+          Due::Net(NetEvent::TcpRebindReset {
+            stream: stream_id,
+            end: line,
+          }),
+        );
+      }
+    }
+    maybe_gc_stream(st, stream_id);
+    return;
+  }
   match dst_state {
     Is::Open => match piece.what {
       What::Octets(bytes) => {
@@ -1673,13 +1739,19 @@ pub(crate) fn look_again(st: &mut State, wakers: &mut Vec<Waker>) {
         }
       }
 
-      if let Some((src_ip, dst_ip)) = st
-        .net
-        .tcp_streams
-        .get(&stream_id)
-        .map(|s| (s.ends[line].address.ip(), s.ends[1 - line].address.ip()))
+      if let Some((src_host, src_ip, dst_host, dst_ip)) =
+        st.net.tcp_streams.get(&stream_id).map(|s| {
+          (
+            s.ends[line].host,
+            s.ends[line].address.ip(),
+            s.ends[1 - line].host,
+            s.ends[1 - line].address.ip(),
+          )
+        })
       {
-        let plan = st.net.plan_for(src_ip, dst_ip);
+        let s_ip = host_plan_ip(st, src_host, src_ip);
+        let d_ip = host_plan_ip(st, dst_host, dst_ip);
+        let plan = st.net.plan_for_hosts(src_host, s_ip, dst_host, d_ip);
         if let Some(s) = st.net.tcp_streams.get_mut(&stream_id)
           && line_room(&s.lines[line], plan.buffer) > 0
           && let Some(w) = s.lines[line].write_waker.take()
@@ -1764,7 +1836,7 @@ pub(crate) fn let_go(
     return;
   }
 
-  st.net.release_tcp_addr(addr);
+  st.net.release_tcp_addr(host, addr);
   let other = 1 - end;
   {
     let s = st.net.tcp_streams.get_mut(&stream_id).unwrap();
@@ -1888,6 +1960,43 @@ fn release_handle_locked(st: &mut State, stream_id: u64, side: usize, wakers: &m
   }
 }
 
+pub(crate) fn handle_tcp_rebind_reset(
+  st: &mut State,
+  stream_id: u64,
+  end: usize,
+  wakers: &mut Vec<Waker>,
+) {
+  let discard = st.net.rst_discards_unread;
+  let keys = if let Some(s) = st.net.tcp_streams.get_mut(&stream_id)
+    && s.ends[end].is == Is::Open
+  {
+    let other = 1 - end;
+    s.ends[end].is = Is::Reset { told: false };
+    if discard {
+      s.lines[other].arrived.clear();
+    }
+    if let Some(w) = s.lines[other].read_waker.take() {
+      wakers.push(w);
+    }
+    s.lines[end].under_way.clear();
+    s.lines[end].stuck_since = None;
+    if let Some(w) = s.lines[end].write_waker.take() {
+      wakers.push(w);
+    }
+    Some((
+      s.lines[end].arrive_key.take(),
+      s.lines[end].give_up_key.take(),
+    ))
+  } else {
+    None
+  };
+  if let Some((akey, gkey)) = keys {
+    cancel_due(st, akey);
+    cancel_due(st, gkey);
+  }
+  maybe_gc_stream(st, stream_id);
+}
+
 pub(crate) fn handle_tcp_connect(
   st: &mut State,
   attempt_id: u64,
@@ -1897,13 +2006,14 @@ pub(crate) fn handle_tcp_connect(
   retries_left: u8,
   wakers: &mut Vec<Waker>,
 ) {
-  if !st.net.tcp_connects.contains_key(&attempt_id) {
-    st.net.release_tcp_addr(client_addr);
+  if !st.net.tcp_connects.contains_key(&attempt_id) || !host_is_alive(st, client_host_id) {
+    st.net.release_tcp_addr(client_host_id, client_addr);
     return;
   }
 
-  if line_cut_between(st, client_addr.ip(), target.ip(), None) {
-    st.net.release_tcp_addr(client_addr);
+  let dst_host = route_host(st, client_host_id, target);
+  if line_cut_for_connect(st, client_host_id, client_addr.ip(), dst_host, target.ip()) {
+    st.net.release_tcp_addr(client_host_id, client_addr);
     st.count("connect timed out (link down)");
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::TimedOut));
@@ -1913,9 +2023,11 @@ pub(crate) fn handle_tcp_connect(
     }
     return;
   }
+  let server_host_id = dst_host.unwrap();
+  let internal_target = to_internal_addr(st, server_host_id, target);
 
-  let Some(listener_id) = st.net.find_tcp_listener(target) else {
-    st.net.release_tcp_addr(client_addr);
+  let Some(listener_id) = st.net.find_tcp_listener(server_host_id, internal_target) else {
+    st.net.release_tcp_addr(client_host_id, client_addr);
     st.count("connect refused");
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::ConnectionRefused));
@@ -1926,13 +2038,11 @@ pub(crate) fn handle_tcp_connect(
     return;
   };
 
-  let (queue_full, server_host_id) = st
+  let queue_full = st
     .net
     .tcp_listeners
     .get(&listener_id)
-    .map_or((false, SCENARIO_HOST), |ln| {
-      (ln.queue.len() >= ln.backlog, ln.host_id)
-    });
+    .is_some_and(|ln| ln.queue.len() >= ln.backlog);
   if queue_full {
     if retries_left > 0 {
       let backoff_secs = match retries_left {
@@ -1955,7 +2065,7 @@ pub(crate) fn handle_tcp_connect(
       );
       return;
     }
-    st.net.release_tcp_addr(client_addr);
+    st.net.release_tcp_addr(client_host_id, client_addr);
     st.count("connect timed out (link down)");
     if let Some(entry) = st.net.tcp_connects.get_mut(&attempt_id) {
       entry.result = Some(Err(io::ErrorKind::TimedOut));
@@ -1971,14 +2081,23 @@ pub(crate) fn handle_tcp_connect(
   let give_up_1 = st.net.draw_down_timeout();
   let now = st.now;
   let only_v6 = target.is_ipv6();
+  let peer_from_client = external_from_addr(
+    st,
+    client_host_id,
+    Some(server_host_id),
+    client_addr,
+    target,
+  );
 
-  let new_end = |host, address| End {
+  let new_end = |host, address, peer_address| End {
     host,
     address,
+    peer_address,
     handles: 1,
     writing: true,
     reading: true,
     is: Is::Open,
+    rebound: false,
     ttl: 64,
     nodelay: false,
     linger: None,
@@ -2002,8 +2121,8 @@ pub(crate) fn handle_tcp_connect(
     stream_id,
     StreamState {
       ends: [
-        new_end(client_host_id, client_addr),
-        new_end(server_host_id, target),
+        new_end(client_host_id, client_addr, target),
+        new_end(server_host_id, internal_target, peer_from_client),
       ],
       lines: [new_line(give_up_0), new_line(give_up_1)],
     },
@@ -2012,7 +2131,7 @@ pub(crate) fn handle_tcp_connect(
   if let Some(ln) = st.net.tcp_listeners.get_mut(&listener_id) {
     ln.queue.push_back(PendingAccept {
       stream_id,
-      peer_addr: client_addr,
+      peer_addr: peer_from_client,
     });
     if let Some(w) = ln.accept_waker.take() {
       wakers.push(w);

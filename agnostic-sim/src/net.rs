@@ -227,6 +227,7 @@ pub(crate) struct ListenerState {
   pub(crate) host_id: u64,
   pub(crate) addr: SocketAddr,
   pub(crate) ttl: u32,
+  pub(crate) only_v6: bool,
   pub(crate) ref_count: usize,
   pub(crate) closed: bool,
   pub(crate) backlog: usize,
@@ -245,10 +246,12 @@ pub(crate) struct StreamState {
 pub(crate) struct End {
   pub(crate) host: u64,
   pub(crate) address: SocketAddr,
+  pub(crate) peer_address: SocketAddr,
   pub(crate) handles: usize,
   pub(crate) writing: bool,
   pub(crate) reading: bool,
   pub(crate) is: Is,
+  pub(crate) rebound: bool,
   pub(crate) ttl: u32,
   pub(crate) nodelay: bool,
   pub(crate) linger: Option<Duration>,
@@ -354,8 +357,11 @@ pub(crate) enum NetEvent {
     line: usize,
     since: Duration,
   },
+  /// Reset returned to a host that wrote on an old TCP stream after `rebind`.
+  TcpRebindReset { stream: u64, end: usize },
   /// A UDP datagram arrives at `to`.
   UdpDeliver {
+    src_host: u64,
     src_id: u64,
     from: SocketAddr,
     to: SocketAddr,
@@ -370,14 +376,14 @@ pub(crate) struct NetState {
   pub(crate) default_plan: Plan,
   pub(crate) links: BTreeMap<(IpAddr, IpAddr), Plan>,
   pub(crate) tcp_listeners: BTreeMap<u64, ListenerState>,
-  pub(crate) tcp_bind_index: BTreeMap<SocketAddr, u64>,
+  pub(crate) tcp_bind_index: BTreeMap<(u64, SocketAddr), u64>,
   pub(crate) tcp_streams: BTreeMap<u64, StreamState>,
   pub(crate) tcp_connects: BTreeMap<u64, ConnectOutcome>,
   pub(crate) udp_sockets: BTreeMap<u64, UdpState>,
-  /// Bind index: supports SO_REUSEPORT groups (`Vec<u64>` of socket IDs sharing `addr`).
-  pub(crate) udp_bind_index: BTreeMap<SocketAddr, Vec<u64>>,
-  /// Tracks `(local_addr, proto)` ephemeral allocations so ports are not reused while live.
-  pub(crate) tcp_in_use: BTreeMap<SocketAddr, usize>,
+  /// Per-host bind index: supports SO_REUSEPORT groups (`Vec<u64>` of socket IDs sharing `addr`).
+  pub(crate) udp_bind_index: BTreeMap<(u64, SocketAddr), Vec<u64>>,
+  /// Tracks `(host_id, local_addr)` ephemeral allocations so ports are not reused while live.
+  pub(crate) tcp_in_use: BTreeMap<(u64, SocketAddr), usize>,
   /// Seed-drawn system behaviour: whether unread bytes are lost on RST.
   pub(crate) rst_discards_unread: bool,
   /// Seed-drawn system behaviour: whether a connected UDP socket hears Port Unreachable.
@@ -406,138 +412,216 @@ impl NetState {
     }
   }
 
-  /// Resolves the active [`Plan`] from `from` to `to`.
-  /// Self-traffic on a named host (`from == to`, non-loopback) uses a healthy [`Plan::new()`]
-  /// unless an explicit per-link plan was installed for `(from, to)`.
-  pub(crate) fn plan_for(&self, from: IpAddr, to: IpAddr) -> Plan {
+  /// Resolves the active [`Plan`] for traffic between `src_host` (`from`) and `dst_host` (`to`).
+  /// Self-traffic on a named host uses a healthy [`Plan::new()`] unless an explicit per-link plan
+  /// was installed for `(from, to)`.
+  pub(crate) fn plan_for_hosts(
+    &self,
+    src_host: u64,
+    from: IpAddr,
+    dst_host: u64,
+    to: IpAddr,
+  ) -> Plan {
     if let Some(plan) = self.links.get(&(from, to)) {
       return plan.clone();
     }
-    if from == to && !from.is_loopback() {
+    if src_host == dst_host && src_host != crate::world::SCENARIO_HOST {
       return Plan::new();
     }
     self.default_plan.clone()
   }
 
-  pub(crate) fn tcp_addr_conflicts(&self, addr: SocketAddr) -> bool {
-    if self.tcp_bind_index.contains_key(&addr) {
+  pub(crate) fn tcp_addr_conflicts(&self, host_id: u64, addr: SocketAddr) -> bool {
+    if self.tcp_bind_index.contains_key(&(host_id, addr)) {
       return true;
     }
-    if !(addr.ip().is_unspecified() || addr.ip().is_loopback()) {
-      return false;
-    }
-    let wildcard = match addr.ip() {
-      IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port()),
-      IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port()),
-    };
+    let port = addr.port();
+    let v4_wild = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    let v6_wild = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     if addr.ip().is_unspecified() {
-      self
-        .tcp_bind_index
-        .keys()
-        .any(|k| k.port() == addr.port() && k.is_ipv4() == addr.is_ipv4() && k.ip().is_loopback())
+      if addr.is_ipv4() {
+        let same_family = self
+          .tcp_bind_index
+          .keys()
+          .any(|&(h, k)| h == host_id && k.port() == port && k.is_ipv4());
+        let dual_v6 = self
+          .tcp_bind_index
+          .get(&(host_id, v6_wild))
+          .and_then(|id| self.tcp_listeners.get(id))
+          .is_some_and(|ln| !ln.only_v6);
+        same_family || dual_v6
+      } else {
+        self
+          .tcp_bind_index
+          .keys()
+          .any(|&(h, k)| h == host_id && k.port() == port)
+      }
+    } else if addr.is_ipv4() {
+      self.tcp_bind_index.contains_key(&(host_id, v4_wild))
+        || self
+          .tcp_bind_index
+          .get(&(host_id, v6_wild))
+          .and_then(|id| self.tcp_listeners.get(id))
+          .is_some_and(|ln| !ln.only_v6)
     } else {
-      self.tcp_bind_index.contains_key(&wildcard)
+      self.tcp_bind_index.contains_key(&(host_id, v6_wild))
     }
   }
 
-  pub(crate) fn udp_addr_conflicts(&self, addr: SocketAddr) -> bool {
-    if self.udp_bind_index.contains_key(&addr) {
+  pub(crate) fn udp_addr_conflicts(&self, host_id: u64, addr: SocketAddr) -> bool {
+    if self.udp_bind_index.contains_key(&(host_id, addr)) {
       return true;
     }
-    if !(addr.ip().is_unspecified() || addr.ip().is_loopback()) {
-      return false;
-    }
-    let wildcard = match addr.ip() {
-      IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port()),
-      IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port()),
-    };
+    let port = addr.port();
+    let v4_wild = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    let v6_wild = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     if addr.ip().is_unspecified() {
-      self
-        .udp_bind_index
-        .keys()
-        .any(|k| k.port() == addr.port() && k.is_ipv4() == addr.is_ipv4() && k.ip().is_loopback())
+      if addr.is_ipv4() {
+        let same_family = self
+          .udp_bind_index
+          .keys()
+          .any(|&(h, k)| h == host_id && k.port() == port && k.is_ipv4());
+        let dual_v6 = self
+          .udp_bind_index
+          .get(&(host_id, v6_wild))
+          .is_some_and(|list| {
+            list
+              .iter()
+              .any(|id| self.udp_sockets.get(id).is_some_and(|s| !s.only_v6))
+          });
+        same_family || dual_v6
+      } else {
+        self
+          .udp_bind_index
+          .keys()
+          .any(|&(h, k)| h == host_id && k.port() == port)
+      }
+    } else if addr.is_ipv4() {
+      self.udp_bind_index.contains_key(&(host_id, v4_wild))
+        || self
+          .udp_bind_index
+          .get(&(host_id, v6_wild))
+          .is_some_and(|list| {
+            list
+              .iter()
+              .any(|id| self.udp_sockets.get(id).is_some_and(|s| !s.only_v6))
+          })
     } else {
-      self.udp_bind_index.contains_key(&wildcard)
+      self.udp_bind_index.contains_key(&(host_id, v6_wild))
     }
   }
 
-  pub(crate) fn alloc_tcp_ephemeral(&mut self, ip: IpAddr) -> Option<SocketAddr> {
+  pub(crate) fn alloc_tcp_ephemeral(&mut self, host_id: u64, ip: IpAddr) -> Option<SocketAddr> {
     let start = self.link_rng.below(EPHEMERAL_SPAN) as u16;
     for offset in 0..EPHEMERAL_SPAN as u16 {
       let port = EPHEMERAL_START.wrapping_add(start.wrapping_add(offset) % (EPHEMERAL_SPAN as u16));
       let addr = SocketAddr::new(ip, port);
-      if !self.tcp_in_use.contains_key(&addr) && !self.tcp_addr_conflicts(addr) {
-        self.tcp_in_use.insert(addr, 1);
+      if !self.tcp_in_use.contains_key(&(host_id, addr)) && !self.tcp_addr_conflicts(host_id, addr)
+      {
+        self.tcp_in_use.insert((host_id, addr), 1);
         return Some(addr);
       }
     }
     None
   }
 
-  pub(crate) fn release_tcp_addr(&mut self, addr: SocketAddr) {
-    if let Some(c) = self.tcp_in_use.get_mut(&addr) {
+  pub(crate) fn release_tcp_addr(&mut self, host_id: u64, addr: SocketAddr) {
+    if let Some(c) = self.tcp_in_use.get_mut(&(host_id, addr)) {
       *c = c.saturating_sub(1);
       if *c == 0 {
-        self.tcp_in_use.remove(&addr);
+        self.tcp_in_use.remove(&(host_id, addr));
       }
     }
   }
 
-  pub(crate) fn alloc_udp_port(&mut self, ip: IpAddr) -> Option<u16> {
+  pub(crate) fn alloc_udp_port(&mut self, host_id: u64, ip: IpAddr) -> Option<u16> {
     let start = self.link_rng.below(EPHEMERAL_SPAN) as u16;
     for offset in 0..EPHEMERAL_SPAN as u16 {
       let port = EPHEMERAL_START.wrapping_add(start.wrapping_add(offset) % (EPHEMERAL_SPAN as u16));
       let addr = SocketAddr::new(ip, port);
-      if !self.udp_addr_conflicts(addr) {
+      if !self.udp_addr_conflicts(host_id, addr) {
         return Some(port);
       }
     }
     None
   }
 
-  pub(crate) fn find_tcp_listener(&self, target: SocketAddr) -> Option<u64> {
-    if let Some(&id) = self.tcp_bind_index.get(&target) {
+  /// Within `dst_host`: exact address, then wildcard of the same family, then `[::]` without
+  /// `only_v6`.
+  pub(crate) fn find_tcp_listener(&self, dst_host: u64, target: SocketAddr) -> Option<u64> {
+    if let Some(&id) = self.tcp_bind_index.get(&(dst_host, target)) {
       return Some(id);
     }
     let wildcard = match target.ip() {
       IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), target.port()),
       IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), target.port()),
     };
-    self.tcp_bind_index.get(&wildcard).copied()
+    if let Some(&id) = self.tcp_bind_index.get(&(dst_host, wildcard)) {
+      return Some(id);
+    }
+    if target.is_ipv4() {
+      let v6_wild = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), target.port());
+      if let Some(&id) = self.tcp_bind_index.get(&(dst_host, v6_wild))
+        && self.tcp_listeners.get(&id).is_some_and(|ln| !ln.only_v6)
+      {
+        return Some(id);
+      }
+    }
+    None
   }
 
-  pub(crate) fn find_udp_target(&self, from: SocketAddr, target: SocketAddr) -> Option<u64> {
-    let list = self.udp_bind_index.get(&target).or_else(|| {
-      let wildcard = match target.ip() {
-        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), target.port()),
-        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), target.port()),
-      };
-      self.udp_bind_index.get(&wildcard)
-    })?;
-    if list.is_empty() {
-      return None;
-    }
-    if list.len() == 1 {
-      return Some(list[0]);
-    }
-    // Deterministic hash of sender address so one sender always reaches the same group member.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    match from.ip() {
-      IpAddr::V4(v4) => {
-        for b in v4.octets() {
-          h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
-        }
+  /// Within `dst_host`: exact address, then wildcard of the same family, then `[::]` without
+  /// `only_v6`. Connected sockets accept only datagrams from their connected peer.
+  pub(crate) fn find_udp_target(
+    &self,
+    dst_host: u64,
+    from: SocketAddr,
+    target: SocketAddr,
+  ) -> Option<u64> {
+    let pick_from = |list: &[u64], require_dual_stack: bool| -> Option<u64> {
+      let eligible: Vec<u64> = list
+        .iter()
+        .copied()
+        .filter(|id| {
+          self.udp_sockets.get(id).is_some_and(|s| {
+            (!require_dual_stack || !s.only_v6)
+              && (s.connected.is_none() || s.connected == Some(from))
+          })
+        })
+        .collect();
+      if eligible.is_empty() {
+        return None;
       }
-      IpAddr::V6(v6) => {
-        for b in v6.octets() {
-          h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
-        }
+      if eligible.len() == 1 {
+        return Some(eligible[0]);
+      }
+      let h = udp_sender_hash(from);
+      Some(eligible[(h % (eligible.len() as u64)) as usize])
+    };
+
+    if let Some(list) = self.udp_bind_index.get(&(dst_host, target))
+      && let Some(id) = pick_from(list, false)
+    {
+      return Some(id);
+    }
+    let wildcard = match target.ip() {
+      IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), target.port()),
+      IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), target.port()),
+    };
+    if let Some(list) = self.udp_bind_index.get(&(dst_host, wildcard))
+      && let Some(id) = pick_from(list, false)
+    {
+      return Some(id);
+    }
+    if target.is_ipv4() {
+      let v6_wild = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), target.port());
+      if let Some(list) = self.udp_bind_index.get(&(dst_host, v6_wild))
+        && let Some(id) = pick_from(list, true)
+      {
+        return Some(id);
       }
     }
-    for b in from.port().to_le_bytes() {
-      h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    Some(list[(h as usize) % list.len()])
+    None
   }
 
   /// Draws a one-way travel duration from `plan`.
@@ -640,4 +724,25 @@ impl NetState {
   pub(crate) fn digest_time(digest: &mut crate::rng::Digest, tag: u8, d: Duration) {
     digest.feed(tag, nanos(d));
   }
+}
+
+/// Deterministic FNV-1a hash of a UDP sender address, identical across 32-bit and 64-bit targets.
+pub(crate) fn udp_sender_hash(from: SocketAddr) -> u64 {
+  let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+  match from.ip() {
+    IpAddr::V4(v4) => {
+      for b in v4.octets() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+      }
+    }
+    IpAddr::V6(v6) => {
+      for b in v6.octets() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+      }
+    }
+  }
+  for b in from.port().to_le_bytes() {
+    h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+  }
+  h
 }

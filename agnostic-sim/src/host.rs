@@ -37,8 +37,12 @@ pub(crate) struct HostState {
   #[allow(dead_code)]
   pub(crate) id: u64,
   pub(crate) name: String,
+  /// External IPv4/IPv6 visible to other hosts (changes on [`Host::rebind`]).
   pub(crate) v4: Ipv4Addr,
   pub(crate) v6: Ipv6Addr,
+  /// Internal interface IPv4/IPv6 known to the machine itself (unchanged by [`Host::rebind`]).
+  pub(crate) internal_v4: Ipv4Addr,
+  pub(crate) internal_v6: Ipv6Addr,
   pub(crate) alive: bool,
   pub(crate) dead_silently: bool,
   pub(crate) held: bool,
@@ -224,8 +228,10 @@ impl Host {
     });
   }
 
-  /// Simulates NAT rebinding: assigns the host a fresh IPv4 and IPv6 address. Existing peer
-  /// traffic addressed to the old IP now leads nowhere.
+  /// Simulates NAT rebinding: assigns the host a fresh external IPv4 and IPv6 address. The
+  /// machine itself does not hear of it (`local_addr` and received `to` stay as before), its
+  /// UDP sockets and TCP listeners are found under the new address, and existing TCP streams are
+  /// parted.
   pub fn rebind(&self) {
     self.shared.with(|st| {
       let (new_v4, new_v6) = alloc_host_ips(st);
@@ -239,30 +245,13 @@ impl Host {
         st.ip_to_host.insert(IpAddr::V4(new_v4), self.id);
         st.ip_to_host.insert(IpAddr::V6(new_v6), self.id);
       }
-      // Update local_addr of the host's UDP sockets (outbound traffic uses new NAT mapping).
-      let udp_ids: Vec<u64> = st
-        .net
-        .udp_sockets
-        .iter()
-        .filter_map(|(&sid, s)| (s.host_id == self.id).then_some(sid))
-        .collect();
-      for sid in udp_ids {
-        if let Some(sock) = st.net.udp_sockets.get_mut(&sid) {
-          let old_addr = sock.addr;
-          let new_ip = if old_addr.is_ipv4() {
-            IpAddr::V4(new_v4)
-          } else {
-            IpAddr::V6(new_v6)
-          };
-          let new_addr = SocketAddr::new(new_ip, old_addr.port());
-          if let Some(list) = st.net.udp_bind_index.get_mut(&old_addr) {
-            list.retain(|&id| id != sid);
-            if list.is_empty() {
-              st.net.udp_bind_index.remove(&old_addr);
-            }
+      // Existing TCP streams on this host are parted: peer writes lead nowhere until timeout,
+      // and writes from this host come from an unknown address and are answered with a reset.
+      for s in st.net.tcp_streams.values_mut() {
+        for side in 0..2 {
+          if s.ends[side].host == self.id {
+            s.ends[side].rebound = true;
           }
-          sock.addr = new_addr;
-          st.net.udp_bind_index.entry(new_addr).or_default().push(sid);
         }
       }
       st.digest.feed(b'N', self.id);
@@ -328,9 +317,9 @@ pub(crate) fn host_default_ip(st: &State, host_id: u64, ipv6: bool) -> IpAddr {
     && let Some(h) = st.hosts.get(&host_id)
   {
     if ipv6 {
-      IpAddr::V6(h.v6)
+      IpAddr::V6(h.internal_v6)
     } else {
-      IpAddr::V4(h.v4)
+      IpAddr::V4(h.internal_v4)
     }
   } else if ipv6 {
     IpAddr::V6(Ipv6Addr::LOCALHOST)
@@ -339,8 +328,88 @@ pub(crate) fn host_default_ip(st: &State, host_id: u64, ipv6: bool) -> IpAddr {
   }
 }
 
-/// Maps `0.0.0.0` / `::` to the host's own IP when binding on a named host, and rejects IPs
-/// that do not belong to the calling host with `AddrNotAvailable`.
+/// Maps `addr` from `src_host` to the destination host: loopback and `0.0.0.0`/`::` lead to
+/// `src_host`, a host's external address leads to that host, and every other IP leads nowhere.
+pub(crate) fn route_host(st: &State, src_host: u64, addr: SocketAddr) -> Option<u64> {
+  if addr.ip().is_loopback() || addr.ip().is_unspecified() {
+    return Some(src_host);
+  }
+  st.ip_to_host.get(&addr.ip()).copied()
+}
+
+/// Returns `true` when `host_id` lost power (`cut_power`) and therefore answers nothing.
+pub(crate) fn host_is_dark(st: &State, host_id: u64) -> bool {
+  host_id != SCENARIO_HOST && st.hosts.get(&host_id).is_some_and(|h| h.dead_silently)
+}
+
+/// Translates an external destination `target` routed to `dst_host` into the address the host
+/// itself sees (undoing NAT rebinding and canonicalising `0.0.0.0`/`::`).
+pub(crate) fn to_internal_addr(st: &State, dst_host: u64, target: SocketAddr) -> SocketAddr {
+  if target.ip().is_unspecified() {
+    return match target.ip() {
+      IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target.port()),
+      IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), target.port()),
+    };
+  }
+  if let Some(h) = st.hosts.get(&dst_host) {
+    if target.ip() == IpAddr::V4(h.v4) {
+      return SocketAddr::new(IpAddr::V4(h.internal_v4), target.port());
+    }
+    if target.ip() == IpAddr::V6(h.v6) {
+      return SocketAddr::new(IpAddr::V6(h.internal_v6), target.port());
+    }
+  }
+  target
+}
+
+/// External source address seen by `dst_host` for a packet/connection sent from `src_host`'s
+/// `local_addr` toward `target`.
+pub(crate) fn external_from_addr(
+  st: &State,
+  src_host: u64,
+  dst_host: Option<u64>,
+  local_addr: SocketAddr,
+  target: SocketAddr,
+) -> SocketAddr {
+  if dst_host == Some(src_host) {
+    return match local_addr.ip() {
+      IpAddr::V4(v4) if v4.is_unspecified() => {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_addr.port())
+      }
+      IpAddr::V6(v6) if v6.is_unspecified() => {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), local_addr.port())
+      }
+      _ => local_addr,
+    };
+  }
+  if let Some(h) = st.hosts.get(&src_host) {
+    let ip = if target.is_ipv6() {
+      IpAddr::V6(h.v6)
+    } else {
+      IpAddr::V4(h.v4)
+    };
+    return SocketAddr::new(ip, local_addr.port());
+  }
+  local_addr
+}
+
+/// External IP representing `host_id` for link-plan lookup (`set_plan_between`).
+pub(crate) fn host_plan_ip(st: &State, host_id: u64, addr_ip: IpAddr) -> IpAddr {
+  if host_id != SCENARIO_HOST
+    && !addr_ip.is_loopback()
+    && let Some(h) = st.hosts.get(&host_id)
+  {
+    return if addr_ip.is_ipv6() {
+      IpAddr::V6(h.v6)
+    } else {
+      IpAddr::V4(h.v4)
+    };
+  }
+  addr_ip
+}
+
+/// Validates `addr` for binding on `host_id`, preserving wildcard addresses (`0.0.0.0` / `::`)
+/// and rejecting IPs that do not belong to the calling host with `AddrNotAvailable`.
 pub(crate) fn resolve_bind_addr(
   st: &State,
   host_id: u64,
@@ -361,26 +430,20 @@ pub(crate) fn resolve_bind_addr(
       format!("unknown host for bind: {addr}"),
     ));
   };
-  match addr.ip() {
-    IpAddr::V4(v4) if v4.is_unspecified() => Ok(SocketAddr::new(IpAddr::V4(h.v4), addr.port())),
-    IpAddr::V6(v6) if v6.is_unspecified() => Ok(SocketAddr::new(IpAddr::V6(h.v6), addr.port())),
-    ip if ip.is_loopback() || ip == IpAddr::V4(h.v4) || ip == IpAddr::V6(h.v6) => Ok(addr),
-    _ => Err(std::io::Error::new(
+  let ip = addr.ip();
+  if ip.is_unspecified()
+    || ip.is_loopback()
+    || ip == IpAddr::V4(h.internal_v4)
+    || ip == IpAddr::V6(h.internal_v6)
+    || ip == IpAddr::V4(h.v4)
+    || ip == IpAddr::V6(h.v6)
+  {
+    Ok(addr)
+  } else {
+    Err(std::io::Error::new(
       std::io::ErrorKind::AddrNotAvailable,
       format!("address not available on host `{}`: {addr}", h.name),
-    )),
-  }
-}
-
-/// Returns `true` when `ip` does not exist in the simulated world or belongs to a host whose
-/// power was cut (`cut_power`), so packets sent to it vanish silently.
-pub(crate) fn host_unreachable(st: &State, ip: IpAddr) -> bool {
-  if ip.is_loopback() || ip.is_unspecified() {
-    return false;
-  }
-  match st.ip_to_host.get(&ip).and_then(|hid| st.hosts.get(hid)) {
-    Some(h) => h.dead_silently,
-    None => true,
+    ))
   }
 }
 

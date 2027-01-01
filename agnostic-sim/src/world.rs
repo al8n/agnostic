@@ -157,13 +157,17 @@ impl State {
     let mut digest = Digest::new();
     digest.feed(b'S', seed);
     let mut hosts = BTreeMap::new();
+    let scenario_v4 = std::net::Ipv4Addr::new(10, 255, 255, 254);
+    let scenario_v6 = std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0xffff, 0xfffe);
     hosts.insert(
       SCENARIO_HOST,
       HostState {
         id: SCENARIO_HOST,
         name: "scenario".to_owned(),
-        v4: std::net::Ipv4Addr::LOCALHOST,
-        v6: std::net::Ipv6Addr::LOCALHOST,
+        v4: scenario_v4,
+        v6: scenario_v6,
+        internal_v4: std::net::Ipv4Addr::LOCALHOST,
+        internal_v6: std::net::Ipv6Addr::LOCALHOST,
         alive: true,
         dead_silently: false,
         held: false,
@@ -178,6 +182,9 @@ impl State {
         held_closures: VecDeque::new(),
       },
     );
+    let mut ip_to_host = BTreeMap::new();
+    ip_to_host.insert(IpAddr::V4(scenario_v4), SCENARIO_HOST);
+    ip_to_host.insert(IpAddr::V6(scenario_v6), SCENARIO_HOST);
     let mut state = Self {
       seed,
       now: BOOT,
@@ -206,7 +213,7 @@ impl State {
       record: record.then(Vec::new),
       net: NetState::new(seed),
       hosts,
-      ip_to_host: BTreeMap::new(),
+      ip_to_host,
       next_host_ip: 1,
       host_actions: Vec::new(),
       task_hosts: BTreeMap::new(),
@@ -670,6 +677,8 @@ impl World {
           name: name.to_owned(),
           v4,
           v6,
+          internal_v4: v4,
+          internal_v6: v6,
           alive: false,
           dead_silently: false,
           held: false,
