@@ -347,6 +347,9 @@ pub trait AfterHandle<F: Send + 'static>:
   fn cancel(self) -> impl Future<Output = Option<Result<F, Self::JoinError>>> + Send;
 
   /// Resets the delay of the task related to this handle.
+  ///
+  /// The new deadline is `duration` measured from when the task was scheduled; if it has
+  /// already passed the task runs immediately, otherwise the timer is reset to that deadline.
   fn reset(&self, duration: core::time::Duration);
 
   /// Aborts the task related to this handle.

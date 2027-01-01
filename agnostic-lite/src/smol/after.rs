@@ -46,6 +46,7 @@ macro_rules! spawn_after {
     let resetter = Resetter::new(duration.clone(), reset_tx);
     let signals = Arc::new(AfterHandleSignals::new());
     let s1 = signals.clone();
+    let start = Instant::now();
     SmolRuntime::$spawn(async move {
       let delay = SmolRuntime::$sleep($instant);
       let future = $future.fuse();
@@ -82,64 +83,39 @@ macro_rules! spawn_after {
           signal = reset_rx.next().fuse() => {
             if signal.is_some() {
               if let Some(d) = duration.load(Ordering::Acquire) {
-                if $instant.checked_sub(d).is_some() {
+                let deadline = start + d;
+                if deadline <= Instant::now() {
                   s1.set_expired();
 
                   futures_util::select_biased! {
-                    res = &mut future => {
-                      s1.set_finished();
-                      let _ = handle_tx.send(Ok(res));
-                      return;
-                    }
-                    canceled = &mut rx => {
-                      if canceled.is_ok() {
+                    res = abort_rx => {
+                      if res.is_ok() {
                         let _ = handle_tx.send(Err(Canceled));
                         return;
                       }
-                      delay.await;
-                      s1.set_expired();
                       let res = future.await;
                       s1.set_finished();
                       let _ = handle_tx.send(Ok(res));
                       return;
                     }
-                  }
-                }
-
-                match $instant.checked_sub(d) {
-                  Some(v) => {
-                    $trait::reset(delay.as_mut(), v);
-                  },
-                  None => {
-                    match d.checked_sub($instant.elapsed()) {
-                      Some(v) => {
-                        $trait::reset(delay.as_mut(), Instant::now() + v);
-                      },
-                      None => {
-                        s1.set_expired();
-
-                        futures_util::select_biased! {
-                          res = &mut future => {
-                            s1.set_finished();
-                            let _ = handle_tx.send(Ok(res));
-                            return;
-                          }
-                          canceled = &mut rx => {
-                            if canceled.is_ok() {
-                              let _ = handle_tx.send(Err(Canceled));
-                              return;
-                            }
-                            delay.await;
-                            s1.set_expired();
-                            let res = future.await;
-                            s1.set_finished();
-                            let _ = handle_tx.send(Ok(res));
-                            return;
-                          }
-                        }
-                      },
+                    res = rx => {
+                      if res.is_ok() {
+                        let _ = handle_tx.send(Err(Canceled));
+                        return;
+                      }
+                      let res = future.await;
+                      s1.set_finished();
+                      let _ = handle_tx.send(Ok(res));
+                      return;
                     }
-                  },
+                    res = future => {
+                      s1.set_finished();
+                      let _ = handle_tx.send(Ok(res));
+                      return;
+                    }
+                  }
+                } else {
+                  $trait::reset(delay.as_mut(), deadline);
                 }
               }
             } else {

@@ -46,6 +46,7 @@ macro_rules! spawn_after {
       let duration = Arc::new(AtomicOptionDuration::none());
       let resetter = Resetter::new(duration.clone(), reset_tx);
       let s1 = signals.clone();
+      let start = ::tokio::time::Instant::now();
       let h = TokioRuntime::$spawn(async move {
         let delay = TokioRuntime::$sleep($instant);
         tokio::pin!(delay);
@@ -68,16 +69,16 @@ macro_rules! spawn_after {
             signal = reset_rx.recv() => {
               if signal.is_some() {
                 if let Some(d) = duration.load(Ordering::Acquire) {
-                  if $instant.checked_sub(d).is_some() {
+                  let deadline = start + d;
+                  if deadline <= ::tokio::time::Instant::now() {
                     s1.set_expired();
 
                     tokio::select! {
+                      biased;
                       canceled = &mut rx => {
                         if canceled.is_ok() {
                           return Err(Canceled);
                         }
-                        delay.await;
-                        s1.set_expired();
                         let res = $future.await;
                         s1.set_finished();
                         return Ok(res);
@@ -87,39 +88,8 @@ macro_rules! spawn_after {
                         return Ok(res);
                       }
                     }
-                  }
-
-                  match $instant.checked_sub(d) {
-                    Some(v) => {
-                      delay.as_mut().reset(v);
-                    },
-                    None => {
-                      match d.checked_sub($instant.elapsed()) {
-                        Some(v) => {
-                          delay.as_mut().reset(::tokio::time::Instant::now() + v);
-                        },
-                        None => {
-                          s1.set_expired();
-
-                          tokio::select! {
-                            canceled = &mut rx => {
-                              if canceled.is_ok() {
-                                return Err(Canceled);
-                              }
-                              delay.await;
-                              s1.set_expired();
-                              let res = $future.await;
-                              s1.set_finished();
-                              return Ok(res);
-                            }
-                            res = &mut $future => {
-                              s1.set_finished();
-                              return Ok(res);
-                            }
-                          }
-                        },
-                      }
-                    },
+                  } else {
+                    delay.as_mut().reset(deadline);
                   }
                 }
               } else {

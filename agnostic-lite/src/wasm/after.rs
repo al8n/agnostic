@@ -39,6 +39,7 @@ macro_rules! spawn_after {
     let duration = Arc::new(AtomicOptionDuration::none());
     let resetter = Resetter::new(duration.clone(), reset_tx);
     let s1 = signals.clone();
+    let start = Instant::now();
     let h = WasmRuntime::$spawn(async move {
       let delay = WasmRuntime::$sleep($instant);
       let future = $future.fuse();
@@ -76,58 +77,34 @@ macro_rules! spawn_after {
             }
 
             if let Some(d) = duration.load(Ordering::Acquire) {
-              if $instant.checked_sub(d).is_some() {
+              let deadline = start + d;
+              if deadline <= Instant::now() {
                 s1.set_expired();
 
                 futures_util::select_biased! {
-                  res = &mut future => {
-                    s1.set_finished();
-                    return Ok(res);
-                  }
-                  canceled = &mut rx => {
-                    if canceled.is_ok() {
+                  res = abort_rx => {
+                    if res.is_ok() {
                       return Err(Canceled);
                     }
-                    delay.await;
-                    s1.set_expired();
                     let res = future.await;
                     s1.set_finished();
                     return Ok(res);
                   }
-                }
-              }
-
-              match $instant.checked_sub(d) {
-                Some(v) => {
-                  $trait::reset(delay.as_mut(), v);
-                },
-                None => {
-                  match d.checked_sub($instant.elapsed()) {
-                    Some(v) => {
-                      $trait::reset(delay.as_mut(), Instant::now() + v);
-                    },
-                    None => {
-                      s1.set_expired();
-
-                      futures_util::select_biased! {
-                        res = &mut future => {
-                          s1.set_finished();
-                          return Ok(res);
-                        }
-                        canceled = &mut rx => {
-                          if canceled.is_ok() {
-                            return Err(Canceled);
-                          }
-                          delay.await;
-                          s1.set_expired();
-                          let res = future.await;
-                          s1.set_finished();
-                          return Ok(res);
-                        }
-                      }
-                    },
+                  res = rx => {
+                    if res.is_ok() {
+                      return Err(Canceled);
+                    }
+                    let res = future.await;
+                    s1.set_finished();
+                    return Ok(res);
                   }
-                },
+                  res = future => {
+                    s1.set_finished();
+                    return Ok(res);
+                  }
+                }
+              } else {
+                $trait::reset(delay.as_mut(), deadline);
               }
             }
           }
