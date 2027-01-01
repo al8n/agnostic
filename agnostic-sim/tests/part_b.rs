@@ -536,7 +536,7 @@ fn plan_draw_triggers_every_fault_category_across_1000_seeds() {
 
     world.name("spike.example", [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))]);
     for _ in 0..256 {
-      let _ = SimRuntime::lookup("spike.example", 80);
+      let _ = SimRuntime::spawn_blocking(|| SimRuntime::lookup("spike.example", 80)).await;
     }
     for _ in 0..512 {
       let _ = SimRuntime::spawn_blocking(|| ()).await;
@@ -605,12 +605,15 @@ fn plan_draw_triggers_every_fault_category_across_1000_seeds() {
   assert!(saw_delay, "Plan::draw must draw non-default delays");
   assert!(saw_rate, "Plan::draw must draw non-zero rates");
   assert!(saw_buffer, "Plan::draw must draw varying buffers");
-  for &fault in Fault::ALL {
-    assert!(
-      seen.contains(&fault),
-      "Fault::{fault:?} never fired across the fault sweep"
-    );
-  }
+  let missing: Vec<Fault> = Fault::ALL
+    .iter()
+    .copied()
+    .filter(|f| !seen.contains(f))
+    .collect();
+  assert!(
+    missing.is_empty(),
+    "Faults never fired across the fault sweep: {missing:?}"
+  );
 }
 
 #[test]
