@@ -114,6 +114,8 @@ pub enum Fault {
   UdpEcnMarked,
   /// A UDP datagram was dropped because the destination receive queue was full.
   UdpDroppedRecvQueueFull,
+  /// A UDP datagram was dropped because its directional rate-pacing queue wait exceeded 200 ms.
+  UdpDroppedRateQueue,
 }
 
 impl Fault {
@@ -149,6 +151,7 @@ impl Fault {
     Self::UdpBitFlipped,
     Self::UdpEcnMarked,
     Self::UdpDroppedRecvQueueFull,
+    Self::UdpDroppedRateQueue,
   ];
 }
 
