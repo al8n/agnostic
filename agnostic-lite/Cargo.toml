@@ -98,7 +98,7 @@ wasm-bindgen-test = "0.3"
 
 [dev-dependencies]
 futures = { version = "0.3", features = ["executor"] }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 embassy-executor = { version = "0.10", features = [
   "executor-thread",
   "platform-std",
