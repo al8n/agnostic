@@ -834,3 +834,328 @@ fn host_factory_runs_with_host_alive_and_without_program_borrow() {
     assert_eq!(world.living(), Vec::new());
   });
 }
+
+// --- Round C: per-host address routing, connected UDP filtering, dark silence, rebind ---
+
+#[test]
+fn two_hosts_each_bind_loopback_port_80_independently() {
+  Sim::new(Options::new(730)).run(|world| async move {
+    let a_got = Arc::new(std::sync::Mutex::new(None));
+    let a_got_h = a_got.clone();
+    let b_got = Arc::new(std::sync::Mutex::new(None));
+    let b_got_h = b_got.clone();
+
+    let a = world.host("a", move || {
+      let a_got_h = a_got_h.clone();
+      async move {
+        let ln = SimTcpListener::bind("127.0.0.1:80").await.unwrap();
+        let udp = SimUdpSocket::bind("127.0.0.1:80").await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(20)).await;
+
+        let srv = SimRuntime::spawn(async move {
+          let (mut s, _) = ln.accept().await.unwrap();
+          s.write_all(b"from-a").await.unwrap();
+          let mut buf = [0u8; 8];
+          let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+          udp.send_to(&buf[..n], from).await.unwrap();
+        });
+
+        let mut c = SimTcpStream::connect("127.0.0.1:80").await.unwrap();
+        let mut out = [0u8; 6];
+        c.read_exact(&mut out).await.unwrap();
+
+        let u = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        u.send_to(b"ua", "127.0.0.1:80").await.unwrap();
+        let mut ubuf = [0u8; 8];
+        let (un, _) = u.recv_from(&mut ubuf).await.unwrap();
+        srv.await.unwrap();
+        *a_got_h.lock().unwrap() = Some((out, ubuf[..un].to_vec()));
+      }
+    });
+
+    let b = world.host("b", move || {
+      let b_got_h = b_got_h.clone();
+      async move {
+        let ln = SimTcpListener::bind("127.0.0.1:80").await.unwrap();
+        let udp = SimUdpSocket::bind("127.0.0.1:80").await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(20)).await;
+
+        let srv = SimRuntime::spawn(async move {
+          let (mut s, _) = ln.accept().await.unwrap();
+          s.write_all(b"from-b").await.unwrap();
+          let mut buf = [0u8; 8];
+          let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+          udp.send_to(&buf[..n], from).await.unwrap();
+        });
+
+        let mut c = SimTcpStream::connect("127.0.0.1:80").await.unwrap();
+        let mut out = [0u8; 6];
+        c.read_exact(&mut out).await.unwrap();
+
+        let u = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        u.send_to(b"ub", "127.0.0.1:80").await.unwrap();
+        let mut ubuf = [0u8; 8];
+        let (un, _) = u.recv_from(&mut ubuf).await.unwrap();
+        srv.await.unwrap();
+        *b_got_h.lock().unwrap() = Some((out, ubuf[..un].to_vec()));
+      }
+    });
+
+    a.ended().await;
+    b.ended().await;
+    assert_eq!(
+      *a_got.lock().unwrap(),
+      Some((*b"from-a", b"ua".to_vec())),
+      "host A loopback traffic must stay on host A"
+    );
+    assert_eq!(
+      *b_got.lock().unwrap(),
+      Some((*b"from-b", b"ub".to_vec())),
+      "host B loopback traffic must stay on host B"
+    );
+    assert_eq!(world.living(), Vec::new());
+  });
+}
+
+#[test]
+fn scenario_wildcard_port_80_does_not_intercept_named_host() {
+  Sim::new(Options::new(731)).run(|world| async move {
+    let sc_ln = SimTcpListener::bind("0.0.0.0:80").await.unwrap();
+    let sc_udp = SimUdpSocket::bind("0.0.0.0:80").await.unwrap();
+
+    let host_got = Arc::new(std::sync::Mutex::new(None));
+    let host_got_h = host_got.clone();
+    let srv = world.host("srv", move || {
+      let host_got_h = host_got_h.clone();
+      async move {
+        let ln = SimTcpListener::bind("0.0.0.0:80").await.unwrap();
+        let udp = SimUdpSocket::bind("0.0.0.0:80").await.unwrap();
+        let (mut s, _) = ln.accept().await.unwrap();
+        s.write_all(b"host-srv").await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+        *host_got_h.lock().unwrap() = Some(buf[..n].to_vec());
+      }
+    });
+    let srv_addr = SocketAddr::new(srv.address(), 80);
+
+    let cli_got = Arc::new(std::sync::Mutex::new(None));
+    let cli_got_h = cli_got.clone();
+    let cli = world.host("cli", move || {
+      let cli_got_h = cli_got_h.clone();
+      async move {
+        SimRuntime::sleep(Duration::from_millis(5)).await;
+        let mut c = SimTcpStream::connect(srv_addr).await.unwrap();
+        let mut buf = [0u8; 8];
+        c.read_exact(&mut buf).await.unwrap();
+        let u = SimUdpSocket::bind("0.0.0.0:0").await.unwrap();
+        u.send_to(b"for-host", srv_addr).await.unwrap();
+        *cli_got_h.lock().unwrap() = Some(buf);
+      }
+    });
+
+    // Scenario connects to its own 127.0.0.1:80 without colliding with `srv`.
+    let sc_srv = SimRuntime::spawn(async move {
+      let (mut s, _) = sc_ln.accept().await.unwrap();
+      s.write_all(b"scenario").await.unwrap();
+      let mut buf = [0u8; 16];
+      let (n, _) = sc_udp.recv_from(&mut buf).await.unwrap();
+      buf[..n].to_vec()
+    });
+    let mut sc_cli = SimTcpStream::connect("127.0.0.1:80").await.unwrap();
+    let mut sc_buf = [0u8; 8];
+    sc_cli.read_exact(&mut sc_buf).await.unwrap();
+    let sc_u = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sc_u.send_to(b"for-sc", "127.0.0.1:80").await.unwrap();
+    let sc_udp_got = sc_srv.await.unwrap();
+
+    cli.ended().await;
+    srv.ended().await;
+    assert_eq!(&sc_buf, b"scenario");
+    assert_eq!(sc_udp_got, b"for-sc");
+    assert_eq!(*cli_got.lock().unwrap(), Some(*b"host-srv"));
+    assert_eq!(*host_got.lock().unwrap(), Some(b"for-host".to_vec()));
+    assert_eq!(world.living(), Vec::new());
+  });
+}
+
+#[test]
+fn connected_udp_socket_ignores_strangers_at_delivery() {
+  Sim::new(Options::new(732)).run(|_| async {
+    let srv = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stranger = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    srv.set_recv_buffer_size(2048).unwrap();
+    srv.connect(peer.local_addr().unwrap()).await.unwrap();
+
+    let srv_addr = srv.local_addr().unwrap();
+    // Stranger floods enough packets to overflow the receive buffer if they were admitted.
+    for _ in 0..20 {
+      stranger.send_to(&[b'X'; 512], srv_addr).await.unwrap();
+    }
+    SimRuntime::sleep(Duration::from_millis(5)).await;
+
+    // Connected peer's datagram must still be admitted and returned by `recv_from`.
+    peer.send_to(b"from-peer", srv_addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, from) = srv.recv_from(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"from-peer");
+    assert_eq!(from, peer.local_addr().unwrap());
+
+    // No stranger packets remain queued.
+    assert!(
+      SimRuntime::timeout(Duration::from_millis(10), srv.recv_from(&mut buf))
+        .await
+        .is_err()
+    );
+  });
+}
+
+#[test]
+fn rebind_preserves_internal_addr_routes_new_ip_and_parts_old_stream() {
+  Sim::new(Options::new(733)).run(|world| async move {
+    let srv_ok = Arc::new(AtomicBool::new(false));
+    let srv_ok_h = srv_ok.clone();
+    let srv_old_reset = Arc::new(AtomicBool::new(false));
+    let srv_old_reset_h = srv_old_reset.clone();
+
+    let srv = world.host("srv", move || {
+      let srv_ok_h = srv_ok_h.clone();
+      let srv_old_reset_h = srv_old_reset_h.clone();
+      async move {
+        let ln = SimTcpListener::bind("0.0.0.0:8200").await.unwrap();
+        let udp = SimUdpSocket::bind("0.0.0.0:8201").await.unwrap();
+        let orig_ln_addr = ln.local_addr().unwrap();
+        let orig_udp_addr = udp.local_addr().unwrap();
+
+        // Accept old stream before rebind.
+        let (mut old_s, _) = ln.accept().await.unwrap();
+        let internal_ip = old_s.local_addr().unwrap().ip();
+
+        // Wait until scenario calls `srv.rebind()`.
+        SimRuntime::sleep(Duration::from_millis(40)).await;
+
+        // Machine itself does not hear of NAT rebind: local_addr stays what it bound.
+        assert_eq!(ln.local_addr().unwrap(), orig_ln_addr);
+        assert_eq!(udp.local_addr().unwrap(), orig_udp_addr);
+
+        // Old stream write from rebound host is answered with a reset.
+        let _ = old_s.write(b"from-new-nat").await;
+        SimRuntime::sleep(Duration::from_millis(10)).await;
+        let err = old_s.write(b"again").await.unwrap_err();
+        srv_old_reset_h.store(
+          err.kind() == io::ErrorKind::ConnectionReset,
+          Ordering::SeqCst,
+        );
+
+        // New TCP connection and UDP datagram addressed to the new external IP still reach us,
+        // and the received UDP `to` stays our original internal address.
+        let (mut new_s, _) = ln.accept().await.unwrap();
+        new_s.write_all(b"rebound-ok").await.unwrap();
+        let mut out = [0u8; 32];
+        let rec = core::future::poll_fn(|cx| udp.poll_recv_message(cx, &mut out))
+          .await
+          .unwrap();
+        assert_eq!(&out[..rec.len], b"ping-new");
+        assert_eq!(rec.to, SocketAddr::new(internal_ip, 8201));
+        srv_ok_h.store(true, Ordering::SeqCst);
+      }
+    });
+
+    let old_ip = srv.address();
+    let new_ip_slot = Arc::new(std::sync::Mutex::new(None::<IpAddr>));
+    let new_ip_c = new_ip_slot.clone();
+    let cli_old_timed_out = Arc::new(AtomicBool::new(false));
+    let cli_old_to = cli_old_timed_out.clone();
+    let cli_new_ok = Arc::new(AtomicBool::new(false));
+    let cli_new_ok_c = cli_new_ok.clone();
+
+    let cli = world.host("cli", move || {
+      let new_ip_c = new_ip_c.clone();
+      let cli_old_to = cli_old_to.clone();
+      let cli_new_ok_c = cli_new_ok_c.clone();
+      async move {
+        SimRuntime::sleep(Duration::from_millis(5)).await;
+        let mut old_c = SimTcpStream::connect(SocketAddr::new(old_ip, 8200))
+          .await
+          .unwrap();
+
+        // Wait until after `srv.rebind()`.
+        SimRuntime::sleep(Duration::from_millis(50)).await;
+        let new_ip = new_ip_c.lock().unwrap().unwrap();
+
+        // New TCP connection + UDP datagram to the new external IP succeed.
+        let mut new_c = SimTcpStream::connect(SocketAddr::new(new_ip, 8200))
+          .await
+          .unwrap();
+        let mut buf = [0u8; 10];
+        new_c.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"rebound-ok");
+        let u = SimUdpSocket::bind("0.0.0.0:0").await.unwrap();
+        u.send_to(b"ping-new", SocketAddr::new(new_ip, 8201))
+          .await
+          .unwrap();
+        cli_new_ok_c.store(true, Ordering::SeqCst);
+
+        // Writes on the old parted stream lead nowhere until TimedOut.
+        old_c.write_all(b"to-old-ip").await.unwrap();
+        loop {
+          SimRuntime::sleep(Duration::from_secs(10)).await;
+          if let Err(e) = old_c.write(b"x").await {
+            cli_old_to.store(e.kind() == io::ErrorKind::TimedOut, Ordering::SeqCst);
+            break;
+          }
+        }
+      }
+    });
+
+    SimRuntime::sleep(Duration::from_millis(25)).await;
+    srv.rebind();
+    *new_ip_slot.lock().unwrap() = Some(srv.address());
+
+    srv.ended().await;
+    cli.ended().await;
+    assert!(
+      srv_old_reset.load(Ordering::SeqCst),
+      "rebound host writing on old stream must get ConnectionReset"
+    );
+    assert!(
+      srv_ok.load(Ordering::SeqCst) && cli_new_ok.load(Ordering::SeqCst),
+      "listener and UDP socket must be reachable under new external IP"
+    );
+    assert!(
+      cli_old_timed_out.load(Ordering::SeqCst),
+      "peer writing to parted old stream must time out"
+    );
+    assert_eq!(world.living(), Vec::new());
+  });
+}
+
+#[test]
+fn dark_host_never_answers_connected_udp_with_refused() {
+  for seed in 0..40u64 {
+    Sim::new(Options::new(seed)).run(|world| async move {
+      let target = world.host("target", || async {
+        SimRuntime::sleep(Duration::from_secs(60)).await;
+      });
+      let dst = SocketAddr::new(target.address(), 9400);
+
+      let sender = world.host("sender", move || async move {
+        SimRuntime::sleep(Duration::from_millis(20)).await;
+        let sock = SimUdpSocket::bind("0.0.0.0:0").await.unwrap();
+        sock.connect(dst).await.unwrap();
+        sock.send(b"ping1").await.unwrap();
+        SimRuntime::sleep(Duration::from_millis(20)).await;
+        // Target is dark (cut_power): must NOT receive ConnectionRefused.
+        sock.send(b"ping2").await.unwrap();
+      });
+
+      SimRuntime::sleep(Duration::from_millis(10)).await;
+      target.cut_power();
+      sender.ended().await;
+      target.ended().await;
+      assert_eq!(world.living(), Vec::new());
+    });
+  }
+}
