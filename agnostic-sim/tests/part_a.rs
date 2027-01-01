@@ -658,6 +658,33 @@ fn ten_thousand_steps_smoke_and_max_steps_limit() {
   );
 }
 
+#[test]
+fn stale_wake_of_completed_task_does_not_consume_a_step() {
+  struct WakeAndReady;
+  impl Future for WakeAndReady {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+      cx.waker().wake_by_ref();
+      Poll::Ready(())
+    }
+  }
+
+  for seed in 0..16u64 {
+    let (delta, _) = Sim::new(Options::new(seed)).run(|world| async move {
+      let before = world.steps();
+      for _ in 0..10 {
+        let h = SimRuntime::spawn(WakeAndReady);
+        h.await.unwrap();
+      }
+      world.steps() - before
+    });
+    assert_eq!(
+      delta, 20,
+      "seed {seed}: stale self-wakes of completed tasks must not cost phantom steps"
+    );
+  }
+}
+
 fn panic_str(payload: Box<dyn std::any::Any + Send>) -> String {
   if let Some(s) = payload.downcast_ref::<&str>() {
     (*s).to_owned()

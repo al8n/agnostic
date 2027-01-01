@@ -1301,3 +1301,102 @@ fn tcp_dropping_read_half_alone_does_not_reset_peer() {
     assert_eq!(got, b"reply");
   });
 }
+
+// --- 6. Independent waiter lists and non-reentrant wakes (round D) ---
+
+#[test]
+fn two_tasks_in_accept_and_recv_from_both_wake() {
+  Sim::new(Options::new(620)).run(|_| async {
+    // 1. Two tasks parked in `accept()` on cloned listeners.
+    let ln1 = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ln2 = ln1.try_clone().unwrap();
+    let addr = ln1.local_addr().unwrap();
+
+    let a1 = SimRuntime::spawn(async move { ln1.accept().await.unwrap().0 });
+    let a2 = SimRuntime::spawn(async move { ln2.accept().await.unwrap().0 });
+    SimRuntime::sleep(Duration::from_millis(5)).await;
+
+    let _c1 = SimTcpStream::connect(addr).await.unwrap();
+    let _c2 = SimTcpStream::connect(addr).await.unwrap();
+
+    let _s1 = SimRuntime::timeout(Duration::from_secs(1), a1)
+      .await
+      .expect("first accept task must wake")
+      .unwrap();
+    let _s2 = SimRuntime::timeout(Duration::from_secs(1), a2)
+      .await
+      .expect("second accept task must wake")
+      .unwrap();
+
+    // 2. Two tasks parked in `recv_from()` on cloned UDP sockets.
+    let u1 = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let u2 = u1.try_clone().unwrap();
+    let uaddr = u1.local_addr().unwrap();
+
+    let r1 = SimRuntime::spawn(async move {
+      let mut buf = [0u8; 16];
+      let (n, _) = u1.recv_from(&mut buf).await.unwrap();
+      buf[..n].to_vec()
+    });
+    let r2 = SimRuntime::spawn(async move {
+      let mut buf = [0u8; 16];
+      let (n, _) = u2.recv_from(&mut buf).await.unwrap();
+      buf[..n].to_vec()
+    });
+    SimRuntime::sleep(Duration::from_millis(5)).await;
+
+    let sender = SimUdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sender.send_to(b"one", uaddr).await.unwrap();
+    sender.send_to(b"two", uaddr).await.unwrap();
+
+    let mut got = vec![
+      SimRuntime::timeout(Duration::from_secs(1), r1)
+        .await
+        .expect("first recv_from task must wake")
+        .unwrap(),
+      SimRuntime::timeout(Duration::from_secs(1), r2)
+        .await
+        .expect("second recv_from task must wake")
+        .unwrap(),
+    ];
+    got.sort();
+    assert_eq!(got, vec![b"one".to_vec(), b"two".to_vec()]);
+  });
+}
+
+#[test]
+fn tcp_cuts_do_not_call_waker_while_holding_state_lock() {
+  use core::task::{Context, Waker};
+  use futures_util::{AsyncRead as _, AsyncWrite as _};
+  use std::sync::Arc;
+
+  struct ReentrantWaker(agnostic_sim::World);
+  impl std::task::Wake for ReentrantWaker {
+    fn wake(self: Arc<Self>) {
+      let _ = self.0.elapsed();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      let _ = self.0.elapsed();
+    }
+  }
+
+  Sim::new(Options::new(621)).run(|world| async move {
+    world.set_plan(Plan::new().with_cuts(true));
+    let ln = SimTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let (c, s) = futures_util::future::join(SimTcpStream::connect(addr), ln.accept()).await;
+    let mut c = c.unwrap();
+    let (mut s, _) = s.unwrap();
+
+    let waker = Waker::from(Arc::new(ReentrantWaker(world.clone())));
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..64 {
+      let _ = core::pin::Pin::new(&mut c).poll_write(&mut cx, b"abcdef");
+    }
+    SimRuntime::sleep(Duration::from_millis(5)).await;
+    let mut buf = [0u8; 64];
+    for _ in 0..64 {
+      let _ = core::pin::Pin::new(&mut s).poll_read(&mut cx, &mut buf);
+    }
+  });
+}
