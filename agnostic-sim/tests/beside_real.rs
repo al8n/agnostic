@@ -63,8 +63,13 @@ where
   outcomes
 }
 
-fn assert_beside_real<T>(name: &str, tokio_out: T, smol_out: T, sim_outcomes: &BTreeSet<T>)
-where
+fn assert_beside_real<T>(
+  name: &str,
+  tokio_out: T,
+  smol_out: T,
+  sim_outcomes: &BTreeSet<T>,
+  extra_allowed: &[(T, &str)],
+) where
   T: Ord + Debug,
 {
   assert!(
@@ -75,6 +80,52 @@ where
     sim_outcomes.contains(&smol_out),
     "{name}: smol outcome {smol_out:?} not among sim outcomes {sim_outcomes:?}"
   );
+  for sim in sim_outcomes {
+    if sim == &tokio_out || sim == &smol_out {
+      continue;
+    }
+    let allowed = extra_allowed.iter().any(|(val, reason)| {
+      assert!(
+        !reason.is_empty(),
+        "{name}: extra_allowed entry must state a reason"
+      );
+      val == sim
+    });
+    assert!(
+      allowed,
+      "{name}: unexpected sim outcome {sim:?} (neither tokio {tokio_out:?}, smol {smol_out:?}, \
+       nor listed in extra_allowed {extra_allowed:?})"
+    );
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct IntervalFacts {
+  t1_ge_t0: bool,
+  t2_ge_t1: bool,
+  burst_fast: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TcpFacts {
+  nodelay: bool,
+  ttl: u32,
+  peer_matches: bool,
+  peek_matches: bool,
+  read_after_reunite: Vec<u8>,
+  read_after_clone_drop: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct UdpFacts {
+  foreign_err: io::ErrorKind,
+  dup_err: io::ErrorKind,
+  peek_data: Vec<u8>,
+  peek_from_matches: bool,
+  recv_data: Vec<u8>,
+  recv_from_matches: bool,
+  conn_peek: Vec<u8>,
+  conn_recv: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -131,7 +182,7 @@ fn beside_real_01_dropped_handle_covers_tokio_and_smol() {
   let s = run_smol(prog::<SmolRuntime>);
   let sim = run_sim_outcomes(prog::<SimRuntime>);
   assert!(t && !s, "expected tokio=true, smol=false; got t={t} s={s}");
-  assert_beside_real("dropped_handle", t, s, &sim);
+  assert_beside_real("dropped_handle", t, s, &sim, &[]);
 }
 
 #[test]
@@ -154,6 +205,7 @@ fn beside_real_02_detached_handle_runs() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -177,6 +229,7 @@ fn beside_real_03_abort_stops_pending_task() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -194,6 +247,7 @@ fn beside_real_04_timeout_ready_future_at_zero() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -211,6 +265,7 @@ fn beside_real_05_timeout_pending_future_expires() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -227,12 +282,13 @@ fn beside_real_06_sleep_zero_completes() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
 #[test]
 fn beside_real_07_interval_missed_ticks_burst() {
-  async fn prog<R: RuntimeLite>() -> bool {
+  async fn prog<R: RuntimeLite>() -> IntervalFacts {
     let period = Duration::from_millis(100);
     let start = R::now();
     let mut iv = R::interval_at(start, period);
@@ -241,7 +297,11 @@ fn beside_real_07_interval_missed_ticks_burst() {
     let before = R::now();
     let t1 = iv.next().await.unwrap();
     let t2 = iv.next().await.unwrap();
-    t1 >= t0 && t2 >= t1 && before.elapsed() < Duration::from_millis(150)
+    IntervalFacts {
+      t1_ge_t0: t1 >= t0,
+      t2_ge_t1: t2 >= t1,
+      burst_fast: before.elapsed() < Duration::from_millis(150),
+    }
   }
 
   let sim = run_sim_outcomes(prog::<SimRuntime>);
@@ -250,6 +310,7 @@ fn beside_real_07_interval_missed_ticks_burst() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -272,6 +333,7 @@ fn beside_real_08_delay_abort_and_cancel() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -292,6 +354,7 @@ fn beside_real_09_yield_now_completes() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -307,6 +370,7 @@ fn beside_real_10_unix_time_is_present() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -323,6 +387,7 @@ fn beside_real_11_fill_random_produces_entropy() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -338,6 +403,7 @@ fn beside_real_12_spawn_blocking_returns_value() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -364,6 +430,7 @@ fn beside_real_13_spawn_blocking_detach_runs() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[],
   );
 }
 
@@ -387,6 +454,10 @@ fn beside_real_14_spawn_blocking_dropped_handle() {
     run_tokio(prog::<TokioRuntime>),
     run_smol(prog::<SmolRuntime>),
     &sim,
+    &[(
+      false,
+      "smol cancels a dropped blocking handle if no worker started it yet",
+    )],
   );
 }
 
@@ -419,6 +490,7 @@ fn beside_real_15_tcp_connect_and_echo() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -437,6 +509,7 @@ fn beside_real_16_tcp_connect_refused_port() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -461,6 +534,7 @@ fn beside_real_17_tcp_connect_timeout_succeeds() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -476,6 +550,7 @@ fn beside_real_18_tcp_bind_foreign_ip_addr_not_available() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -495,6 +570,7 @@ fn beside_real_19_tcp_bind_duplicate_addr_in_use() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -521,6 +597,7 @@ fn beside_real_20_tcp_shutdown_write_delivers_all_then_eof() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -554,6 +631,7 @@ fn beside_real_21_tcp_drop_write_half_sends_fin_keeps_read() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -583,6 +661,7 @@ fn beside_real_22_tcp_drop_clean_empty_buffer_gives_eof() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -616,6 +695,7 @@ fn beside_real_23_tcp_drop_with_unread_octets_sends_reset() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -646,6 +726,7 @@ fn beside_real_24_tcp_linger_zero_drop_sends_reset() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -698,6 +779,16 @@ fn beside_real_25_tcp_reset_after_data_covers_both_os_behaviours() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[
+      (
+        ResetAfterDataOutcome::ReadDataThenReset,
+        "BSD/macOS and Windows may deliver already-buffered bytes before reporting ConnectionReset",
+      ),
+      (
+        ResetAfterDataOutcome::ImmediateReset,
+        "Linux discards unread receive-buffer bytes on RST",
+      ),
+    ],
   );
 }
 
@@ -735,12 +826,13 @@ fn beside_real_26_tcp_write_after_peer_closed_succeeds_then_errors() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
 #[test]
 fn beside_real_27_tcp_peek_split_reunite_try_clone_and_options() {
-  async fn prog<N: Net>() -> bool {
+  async fn prog<N: Net>() -> TcpFacts {
     let ln = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = ln.local_addr().unwrap();
     let srv = N::Runtime::spawn(async move {
@@ -765,12 +857,13 @@ fn beside_real_27_tcp_peek_split_reunite_try_clone_and_options() {
     let c2 = N::TcpStream::connect(addr).await.unwrap();
     c1.set_nodelay(true).unwrap();
     c1.set_ttl(55).unwrap();
-    let opts_ok =
-      c1.nodelay().unwrap() && c1.ttl().unwrap() == 55 && c1.peer_addr().unwrap() == addr;
+    let nodelay = c1.nodelay().unwrap();
+    let ttl = c1.ttl().unwrap();
+    let peer_matches = c1.peer_addr().unwrap() == addr;
 
     let mut peek_buf = [0u8; 6];
     let pn = c1.peek(&mut peek_buf).await.unwrap();
-    let peek_ok = pn > 0 && b"foobar".starts_with(&peek_buf[..pn]);
+    let peek_matches = pn > 0 && b"foobar".starts_with(&peek_buf[..pn]);
 
     let (r1, w1) = c1.into_split();
     let (r2, w2) = c2.into_split();
@@ -789,7 +882,14 @@ fn beside_real_27_tcp_peek_split_reunite_try_clone_and_options() {
     c2_clone.read_to_end(&mut b2).await.unwrap();
 
     srv.await.unwrap();
-    opts_ok && peek_ok && b1 == b"foobar" && b2 == b"clone-ok"
+    TcpFacts {
+      nodelay,
+      ttl,
+      peer_matches,
+      peek_matches,
+      read_after_reunite: b1,
+      read_after_clone_drop: b2,
+    }
   }
 
   let sim = run_sim_outcomes(prog::<SimNet>);
@@ -798,12 +898,13 @@ fn beside_real_27_tcp_peek_split_reunite_try_clone_and_options() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
 #[test]
 fn beside_real_28_udp_send_recv_peek_connect_and_bind_errors() {
-  async fn prog<N: Net>() -> bool {
+  async fn prog<N: Net>() -> UdpFacts {
     let foreign_err = expect_err(N::UdpSocket::bind("1.1.1.1:9999").await).kind();
     let a = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let b = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -824,24 +925,30 @@ fn beside_real_28_udp_send_recv_peek_connect_and_bind_errors() {
         Err(e) => panic!("unexpected peek_from error: {e}"),
       }
     };
-    let peek_ok = &buf[..pn] == b"dgram" && pfrom == a_addr;
+    let peek_data = buf[..pn].to_vec();
+    let peek_from_matches = pfrom == a_addr;
     let (rn, rfrom) = b.recv_from(&mut buf).await.unwrap();
-    let recv_ok = &buf[..rn] == b"dgram" && rfrom == a_addr;
+    let recv_data = buf[..rn].to_vec();
+    let recv_from_matches = rfrom == a_addr;
 
     a.connect(b_addr).await.unwrap();
     b.connect(a_addr).await.unwrap();
     a.send(b"conn").await.unwrap();
     let cn = b.peek(&mut buf).await.unwrap();
-    let conn_peek_ok = &buf[..cn] == b"conn";
+    let conn_peek = buf[..cn].to_vec();
     let cn2 = b.recv(&mut buf).await.unwrap();
-    let conn_recv_ok = &buf[..cn2] == b"conn";
+    let conn_recv = buf[..cn2].to_vec();
 
-    foreign_err == io::ErrorKind::AddrNotAvailable
-      && dup_err == io::ErrorKind::AddrInUse
-      && peek_ok
-      && recv_ok
-      && conn_peek_ok
-      && conn_recv_ok
+    UdpFacts {
+      foreign_err,
+      dup_err,
+      peek_data,
+      peek_from_matches,
+      recv_data,
+      recv_from_matches,
+      conn_peek,
+      conn_recv,
+    }
   }
 
   let sim = run_sim_outcomes(prog::<SimNet>);
@@ -850,6 +957,7 @@ fn beside_real_28_udp_send_recv_peek_connect_and_bind_errors() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[],
   );
 }
 
@@ -888,5 +996,278 @@ fn beside_real_29_udp_connected_to_closed_port_covers_refused_and_silent() {
     run_tokio(prog::<TokioNet>),
     run_smol(prog::<SmolNet>),
     &sim,
+    &[
+      (
+        UdpClosedOutcome::Refused,
+        "Linux reports ICMP Port Unreachable as ConnectionRefused on connected UDP",
+      ),
+      (
+        UdpClosedOutcome::Silent,
+        "some OSes or firewalls stay silent on datagrams to closed UDP ports",
+      ),
+    ],
+  );
+}
+
+// --- Additional beside-real programs covering Letter H edge behaviours ---
+
+#[test]
+fn beside_real_30_tcp_drop_read_half_keeps_write_open() {
+  async fn prog<N: Net>() -> Vec<u8> {
+    let ln = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let srv = N::Runtime::spawn(async move {
+      let (mut s, _) = ln.accept().await.unwrap();
+      s.write_all(b"ignored-by-peer").await.unwrap();
+      s.flush().await.unwrap();
+      let mut got = Vec::new();
+      s.read_to_end(&mut got).await.unwrap();
+      got
+    });
+
+    let c = N::TcpStream::connect(addr).await.unwrap();
+    let (rh, mut wh) = c.into_split();
+    drop(rh);
+    N::Runtime::sleep(Duration::from_millis(30)).await;
+    wh.write_all(b"still-here").await.unwrap();
+    drop(wh);
+    srv.await.unwrap()
+  }
+
+  let sim = run_sim_outcomes(prog::<SimNet>);
+  assert_beside_real(
+    "tcp_drop_read_half_keeps_write",
+    run_tokio(prog::<TokioNet>),
+    run_smol(prog::<SmolNet>),
+    &sim,
+    &[],
+  );
+}
+
+#[test]
+fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
+  async fn prog<N: Net>() -> (bool, Vec<u8>) {
+    let ln = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let srv = N::Runtime::spawn(async move {
+      let (mut s, _) = ln.accept().await.unwrap();
+      N::Runtime::sleep(Duration::from_millis(20)).await;
+      let write_ok = s.write_all(b"after-shut-read").await.is_ok();
+      let _ = s.flush().await;
+      let mut reply = Vec::new();
+      s.read_to_end(&mut reply).await.unwrap();
+      (write_ok, reply)
+    });
+
+    let mut c = N::TcpStream::connect(addr).await.unwrap();
+    c.shutdown(Shutdown::Read).unwrap();
+    N::Runtime::sleep(Duration::from_millis(40)).await;
+    c.write_all(b"client-still-writes").await.unwrap();
+    c.shutdown(Shutdown::Write).unwrap();
+    srv.await.unwrap()
+  }
+
+  let sim = run_sim_outcomes(prog::<SimNet>);
+  assert_beside_real(
+    "tcp_shutdown_read_and_octets",
+    run_tokio(prog::<TokioNet>),
+    run_smol(prog::<SmolNet>),
+    &sim,
+    &[],
+  );
+}
+
+#[test]
+fn beside_real_32_two_tasks_in_accept_both_receive_connections() {
+  async fn prog<N: Net>() -> Vec<Vec<u8>> {
+    let ln = Arc::new(N::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let addr = ln.local_addr().unwrap();
+    let ln1 = ln.clone();
+    let ln2 = ln.clone();
+    let a1 = N::Runtime::spawn(async move {
+      let (mut s, _) = ln1.accept().await.unwrap();
+      let mut buf = [0u8; 3];
+      s.read_exact(&mut buf).await.unwrap();
+      buf.to_vec()
+    });
+    let a2 = N::Runtime::spawn(async move {
+      let (mut s, _) = ln2.accept().await.unwrap();
+      let mut buf = [0u8; 3];
+      s.read_exact(&mut buf).await.unwrap();
+      buf.to_vec()
+    });
+    N::Runtime::sleep(Duration::from_millis(20)).await;
+
+    let mut c1 = N::TcpStream::connect(addr).await.unwrap();
+    c1.write_all(b"one").await.unwrap();
+    let mut c2 = N::TcpStream::connect(addr).await.unwrap();
+    c2.write_all(b"two").await.unwrap();
+
+    let mut got = vec![a1.await.unwrap(), a2.await.unwrap()];
+    got.sort();
+    got
+  }
+
+  let sim = run_sim_outcomes(prog::<SimNet>);
+  assert_beside_real(
+    "two_tasks_in_accept",
+    run_tokio(prog::<TokioNet>),
+    run_smol(prog::<SmolNet>),
+    &sim,
+    &[],
+  );
+}
+
+#[test]
+fn beside_real_33_stranger_cannot_reach_connected_udp_socket() {
+  async fn prog<N: Net>() -> (Vec<u8>, bool) {
+    let peer = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stranger = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let conn = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let conn_addr = conn.local_addr().unwrap();
+    conn.connect(peer_addr).await.unwrap();
+
+    stranger.send_to(b"intruder", conn_addr).await.unwrap();
+    N::Runtime::sleep(Duration::from_millis(20)).await;
+    peer.send_to(b"friend", conn_addr).await.unwrap();
+
+    let mut buf = [0u8; 16];
+    let (n, from) = conn.recv_from(&mut buf).await.unwrap();
+    (buf[..n].to_vec(), from == peer_addr)
+  }
+
+  let sim = run_sim_outcomes(prog::<SimNet>);
+  assert_beside_real(
+    "stranger_to_connected_udp",
+    run_tokio(prog::<TokioNet>),
+    run_smol(prog::<SmolNet>),
+    &sim,
+    &[],
+  );
+}
+
+#[test]
+fn beside_real_34_connect_dropped_after_success_closes_accepted_peer() {
+  async fn prog<N: Net>() -> PeerResetOutcome {
+    let ln = N::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let srv = N::Runtime::spawn(async move {
+      let (mut s, _) = ln.accept().await.unwrap();
+      let mut buf = [0u8; 8];
+      match N::Runtime::timeout(Duration::from_secs(2), s.read(&mut buf)).await {
+        Ok(Ok(0)) => PeerResetOutcome::Eof,
+        Ok(Err(e)) if is_reset_like(e.kind()) => PeerResetOutcome::Reset,
+        _ => PeerResetOutcome::Other,
+      }
+    });
+
+    let mut cfut = Box::pin(N::TcpStream::connect(addr));
+    let mut polled = false;
+    let ready_stream = core::future::poll_fn(|cx| {
+      if polled {
+        return core::task::Poll::Ready(None);
+      }
+      polled = true;
+      match cfut.as_mut().poll(cx) {
+        core::task::Poll::Ready(res) => core::task::Poll::Ready(Some(res)),
+        core::task::Poll::Pending => core::task::Poll::Ready(None),
+      }
+    })
+    .await;
+    if let Some(res) = ready_stream {
+      drop(res.unwrap());
+    } else {
+      N::Runtime::sleep(Duration::from_millis(30)).await;
+      drop(cfut);
+    }
+
+    srv.await.unwrap()
+  }
+
+  let sim = run_sim_outcomes(prog::<SimNet>);
+  assert_beside_real(
+    "connect_dropped_after_success",
+    run_tokio(prog::<TokioNet>),
+    run_smol(prog::<SmolNet>),
+    &sim,
+    &[],
+  );
+}
+
+#[test]
+fn beside_real_35_sleep_reset_without_repoll_fires_at_new_deadline() {
+  use agnostic_lite::time::AsyncLocalSleep;
+  use core::{
+    pin::Pin,
+    task::{Context, Poll},
+  };
+
+  struct ResetWithoutRepoll<R: RuntimeLite> {
+    sleep: Pin<Box<R::Sleep>>,
+    phase: u8,
+  }
+
+  impl<R: RuntimeLite> Future for ResetWithoutRepoll<R> {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+      match self.phase {
+        0 => {
+          assert!(self.sleep.as_mut().poll(cx).is_pending());
+          let target = R::now() + Duration::from_millis(20);
+          self.sleep.as_mut().reset(target);
+          self.phase = 1;
+          Poll::Pending
+        }
+        1 => match self.sleep.as_mut().poll(cx) {
+          Poll::Ready(_) => Poll::Ready(true),
+          Poll::Pending => Poll::Pending,
+        },
+        _ => unreachable!(),
+      }
+    }
+  }
+
+  async fn prog<R: RuntimeLite>() -> bool {
+    let fut = ResetWithoutRepoll::<R> {
+      sleep: Box::pin(R::sleep(Duration::from_secs(10))),
+      phase: 0,
+    };
+    R::timeout(Duration::from_secs(2), fut)
+      .await
+      .unwrap_or(false)
+  }
+
+  let sim = run_sim_outcomes(prog::<SimRuntime>);
+  assert_beside_real(
+    "sleep_reset_without_repoll",
+    run_tokio(prog::<TokioRuntime>),
+    run_smol(prog::<SmolRuntime>),
+    &sim,
+    &[],
+  );
+}
+
+#[test]
+fn beside_real_36_empty_udp_datagrams_deliver_zero_length() {
+  async fn prog<N: Net>() -> (usize, bool) {
+    let a = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = N::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+    a.send_to(&[], b_addr).await.unwrap();
+    let mut buf = [0u8; 8];
+    let (n, from) = b.recv_from(&mut buf).await.unwrap();
+    (n, from == a_addr)
+  }
+
+  let sim = run_sim_outcomes(prog::<SimNet>);
+  assert_beside_real(
+    "empty_udp_datagrams",
+    run_tokio(prog::<TokioNet>),
+    run_smol(prog::<SmolNet>),
+    &sim,
+    &[],
   );
 }

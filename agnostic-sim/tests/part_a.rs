@@ -1031,6 +1031,26 @@ fn seeds_reaps_threads_incrementally_and_block_on_drives_unboxed_futures() {
   assert_eq!(local, 99);
 }
 
+#[test]
+#[ignore]
+fn one_million_steps_throughput() {
+  let started = std::time::Instant::now();
+  let (_, rep) = Sim::new(Options::new(1_000_000).with_max_steps(2_000_000)).run(|_| async {
+    for _ in 0..1_000_000u64 {
+      SimRuntime::yield_now().await;
+    }
+  });
+  let wall = started.elapsed();
+  let steps_per_sec = (rep.steps() as f64) / wall.as_secs_f64();
+  println!(
+    "agnostic-sim throughput: {} steps in {:?} ({:.0} steps/s)",
+    rep.steps(),
+    wall,
+    steps_per_sec
+  );
+  assert!(rep.steps() >= 1_000_000);
+}
+
 fn panic_str(payload: Box<dyn std::any::Any + Send>) -> String {
   if let Some(s) = payload.downcast_ref::<&str>() {
     (*s).to_owned()
