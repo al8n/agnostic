@@ -1198,7 +1198,6 @@ fn beside_real_34_connect_dropped_after_success_closes_accepted_peer() {
 
 #[test]
 fn beside_real_35_sleep_reset_without_repoll_fires_at_new_deadline() {
-  use agnostic_lite::time::AsyncLocalSleep;
   use core::{
     pin::Pin,
     task::{Context, Poll},
