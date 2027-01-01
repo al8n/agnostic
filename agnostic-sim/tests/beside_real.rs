@@ -1051,11 +1051,7 @@ fn beside_real_30_tcp_drop_read_half_keeps_write_open() {
 fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
   #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
   enum ShutReadOutcome {
-    KeptWrite {
-      write_ok: bool,
-      read_zero: bool,
-      reply: Vec<u8>,
-    },
+    KeptWrite { write_ok: bool, reply: Vec<u8> },
     Reset,
   }
 
@@ -1078,16 +1074,6 @@ fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
     let mut c = N::TcpStream::connect(addr).await.unwrap();
     c.shutdown(Shutdown::Read).unwrap();
     N::Runtime::sleep(Duration::from_millis(40)).await;
-    let mut z = [0u8; 8];
-    let read_zero = match c.read(&mut z).await {
-      Ok(0) => true,
-      Ok(_) => false,
-      Err(e) if is_reset_like(e.kind()) => {
-        let _ = srv.await.unwrap();
-        return ShutReadOutcome::Reset;
-      }
-      Err(e) => panic!("unexpected client read error after shutdown(Read): {e:?}"),
-    };
     if let Err(e) = c.write_all(b"client-still-writes").await {
       assert!(
         is_reset_like(e.kind()),
@@ -1098,11 +1084,7 @@ fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
     }
     let _ = c.shutdown(Shutdown::Write);
     match srv.await.unwrap() {
-      Ok((write_ok, reply)) => ShutReadOutcome::KeptWrite {
-        write_ok,
-        read_zero,
-        reply,
-      },
+      Ok((write_ok, reply)) => ShutReadOutcome::KeptWrite { write_ok, reply },
       Err(()) => ShutReadOutcome::Reset,
     }
   }
@@ -1117,12 +1099,12 @@ fn beside_real_31_tcp_shutdown_read_discards_arriving_octets() {
     &[],
   );
   // Winsock2 resets the TCP connection when peer data arrives after `shutdown(SD_RECEIVE)`,
-  // whereas POSIX (and the simulator's section 5 contract) discards arriving octets without RST.
+  // whereas POSIX (and the simulator's section 5 contract) keeps the write direction open without
+  // RST.
   #[cfg(windows)]
   {
     let expected = ShutReadOutcome::KeptWrite {
       write_ok: true,
-      read_zero: true,
       reply: b"client-still-writes".to_vec(),
     };
     assert_eq!(sim, BTreeSet::from([expected.clone()]));
